@@ -48,6 +48,17 @@ async function run() {
     });
     console.log("ECTS Plan Result:\n", ectsResult.content[0].text);
 
+    console.log("\n5️⃣ Testing search_regulations (NTUT Academic Regulations)...");
+    const regResult = await client.callTool({
+        name: "search_regulations",
+        arguments: { keyword: "學則" }
+    });
+    const parsedRegs = JSON.parse(regResult.content[0].text);
+    console.log(`Found ${parsedRegs.total_matches} regulations matching '學則'!`);
+    if (parsedRegs.regulations.length > 0) {
+        console.log(`First match: [${parsedRegs.regulations[0].id}] ${parsedRegs.regulations[0].name} (${parsedRegs.regulations[0].unit})`);
+    }
+
     console.log("\n🎉 All tests passed successfully!");
     process.exit(0);
 }

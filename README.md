@@ -35,7 +35,7 @@
 
 ## 🌟 核心特色 (Features)
 
-本 MCP Server 提供 18 個 Tools，涵蓋從選課防呆到出國交換的完整生命週期。課程查詢會合併日間部、進修部與研究所資料：
+本 MCP Server 提供 21 個 Tools，涵蓋從教務法規查詢、選課防呆到出國交換的完整生命週期。課程查詢會合併日間部、進修部與研究所資料：
 
 1. **`search_courses`**：支援多維度精準過濾（關鍵字、系所、班級、必選修、學分數、全英語授課）。內建「空堂/避開時段」功能，AI 能直接篩選出不衝堂的課程。
 2. **`check_graduation_requirements`**：企業級畢業審核引擎，支援跨類別選修溢出（Overflow 折抵）、學分採計上限（Cap）、重複修習同名/同課號去重過濾、缺額優先最佳化分配與非學分門檻審查。
@@ -50,7 +50,8 @@
 11. **`get_classroom_location`**：查詢教室與大樓，評估跑堂動線。
 12. **`get_course_history`** / **`get_course_details`**：歷年修課人數與課程大綱原始檔查詢。
 13. **`get_departments`** / **`get_programs`** / **`get_program_courses`**：系所與微學程清單查詢。
-14. **`refresh_cache`** / **`get_data_freshness`**：即時快取控制與新鮮度檢查。
+14. **`search_regulations`** / **`get_regulation_categories`** / **`get_regulation_details`**：北科大教務處法規一覽表查詢。即時解析官方最新修訂法規，支援關鍵字、分類與承辦組別搜尋，並提供中英文版官方 PDF 下載連結（離線狀態自動降級回退快照）。
+15. **`refresh_cache`** / **`get_data_freshness`**：即時快取控制與新鮮度檢查（涵蓋課程與教務法規）。
 
 *(註：Server 啟動時會預先載入最新學期資料，並每 30 分鐘更新一次快取；可使用 `refresh_cache` 手動更新。)*
 
@@ -114,8 +115,12 @@ agy mcp add ntut-course node <專案根目錄>/dist/index.js
 > **留學學分審核情境：**
 > 「這是我準備申請海外碩士的 Appendix 要求。請用 `evaluate_ects_plan` 幫我查核我這四年修過的課（代碼：3103021, 3004138... 等），以 1:1.5 的比例轉換成 ECTS，看看我的數學和資工領域有沒有達標？完成後請用 `export_markdown_appendix` 輸出成報表存到桌面上。」
 
+> **教務法規查詢情境：**
+> 「我想了解北科大關於學生選課與學分抵免的相關規定。請用 `search_regulations` 搜尋『選課』與『抵免』法規，並用 `get_regulation_details` 查出最新修正日期與官方 PDF 下載網址。」
+
 > **研究所排課防呆情境：**
 > 「我是資工所碩士生，星期三下午要 Meeting。請幫我規劃一套下學期 9 學分的課表。排好後請用 `validate_schedule` 驗證衝堂，並用 `check_prerequisites` 確保我沒有踩到擋修地雷，最後幫我用 `export_schedule_ics` 產出行事曆檔案。」
+
 
 ---
 

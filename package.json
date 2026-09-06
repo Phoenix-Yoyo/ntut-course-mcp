@@ -3,6 +3,9 @@
   "version": "6.0.0",
   "description": "An MCP Server for NTUT courses designed for advanced course planning and study abroad credit mapping via AI.",
   "main": "dist/index.js",
+  "bin": {
+    "ntut-course-mcp": "dist/index.js"
+  },
   "type": "module",
   "files": [
     "dist",

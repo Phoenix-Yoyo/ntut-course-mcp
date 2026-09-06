@@ -162,6 +162,26 @@ export interface GraduationAuditReport {
     audit_notes: string[];
 }
 
+// Academic Regulations Types (教務法規一覽表)
+export interface AcademicRegulation {
+    id: string; // e.g. "A1", "E1"
+    category: string; // e.g. "（A）學則與章程"
+    category_code: string; // e.g. "A"
+    name: string; // e.g. "國立臺北科技大學學則"
+    updated_at: string; // e.g. "115.08.05"
+    unit: string; // e.g. "教務處"
+    url_zh: string | null; // Chinese PDF link
+    url_en: string | null; // English PDF link
+    source_url: string; // Official web source URL
+}
+
+export interface RegulationCategorySummary {
+    code: string; // e.g. "A"
+    name: string; // e.g. "學則與章程"
+    fullName: string; // e.g. "（A）學則與章程"
+    count: number;
+}
+
 // Tool Definition & Context
 export interface ToolDefinition {
     name: string;
@@ -169,3 +189,4 @@ export interface ToolDefinition {
     inputSchema: Record<string, any>;
     handler: (args: any) => Promise<any>;
 }
+

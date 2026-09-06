@@ -128,3 +128,22 @@ export class ValidationError extends McpError {
         );
     }
 }
+
+/**
+ * Thrown when a queried academic regulation is not found.
+ */
+export class RegulationNotFoundError extends McpError {
+    constructor(idOrName: string, availableSuggestions?: string[]) {
+        const suggestionText = availableSuggestions && availableSuggestions.length > 0
+            ? `您可能在找：${availableSuggestions.slice(0, 5).join(", ")}。亦可使用 search_regulations 透過關鍵字模糊查詢。`
+            : "請確認法規代碼 (如 'A1', 'E1') 或法規名稱關鍵字，亦可調用 get_regulation_categories 查詢所有分類。";
+
+        super(
+            "REGULATION_NOT_FOUND",
+            `查無法規代號或名稱為「${idOrName}」的教務法規。`,
+            suggestionText,
+            { query: idOrName, suggestions: availableSuggestions }
+        );
+    }
+}
+

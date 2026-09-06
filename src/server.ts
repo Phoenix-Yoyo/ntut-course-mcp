@@ -12,6 +12,7 @@ import { scheduleTools } from "./tools/scheduleTools.js";
 import { academicAuditTools } from "./tools/academicAuditTools.js";
 import { internationalTools } from "./tools/internationalTools.js";
 import { departmentTools } from "./tools/departmentTools.js";
+import { regulationTools } from "./tools/regulationTools.js";
 
 export function createServer(): Server {
     const server = new Server(
@@ -33,7 +34,8 @@ export function createServer(): Server {
         .registerAll(scheduleTools)
         .registerAll(academicAuditTools)
         .registerAll(internationalTools)
-        .registerAll(departmentTools);
+        .registerAll(departmentTools)
+        .registerAll(regulationTools);
 
     // MCP Handler: List Tools
     server.setRequestHandler(ListToolsRequestSchema, async () => {
