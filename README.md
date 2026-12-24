@@ -73,7 +73,7 @@
 
 ```bash
 # 1. 複製專案
-git clone https://github.com/<your-username>/ntut-course-mcp.git
+git clone https://github.com/Phoenix-Yoyo/ntut-course-mcp.git
 cd ntut-course-mcp
 
 # 2. 安裝依賴套件
