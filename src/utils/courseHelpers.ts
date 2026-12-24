@@ -50,15 +50,76 @@ export function isGraduateClassName(className: string): boolean {
     );
 }
 
+export interface CourseLevelInfo {
+    isGraduateLevel: boolean;
+    isGraduateOnly: boolean;
+    isCrossListedWithUndergrad: boolean;
+    hasGraduateClass: boolean;
+    hasUndergraduateClass: boolean;
+    levelNote?: string;
+}
+
+/**
+ * Determine whether a class name represents an undergraduate class.
+ */
+export function isUndergraduateClassName(className: string): boolean {
+    if (!className || isGraduateClassName(className)) return false;
+    return /(?:博雅|大學部|\(大\)|（大）|四技|二技|五專|外生[一二三四]|[\u4e00-\u9fff]+[一二三四五][甲乙丙丁]?$)/.test(
+        className
+    );
+}
+
+/**
+ * Detect whether course notes indicate cross-listing (合開) with undergraduate classes.
+ */
+export function hasUndergradCrossListNote(notes?: string): boolean {
+    if (!notes || !/合開/.test(notes)) return false;
+    const cleaned = notes.replace(/(?:碩|博|研)[一二三四五六七]/g, "");
+    return /(?:大學部|大[一二三四]|四技|二技|(?<![碩博研第週節年人樓室棟館])[\u4e00-\u9fff]{1,4}[三四][甲乙丙丁]?(?=[、,，/／&＆+＋與和及\s(（]|合開))/.test(
+        cleaned
+    );
+}
+
+/**
+ * Compute detailed graduate / undergraduate / cross-listed classification for a course.
+ * Avoids treating undergrad-only courses or cross-listed courses as graduate-only.
+ */
+export function getCourseLevelInfo(course: Course): CourseLevelInfo {
+    const classNames = (course.class || []).map((cls) => cls.name || "").filter(Boolean);
+    const hasGraduateClass = classNames.some((n) => isGraduateClassName(n));
+    const hasUndergraduateClass = classNames.some((n) => isUndergraduateClassName(n));
+    const inGradDataset =
+        course._division === "研究所" || Boolean(course._divisions?.includes("研究所"));
+
+    const isGraduateLevel = hasGraduateClass || (inGradDataset && !hasUndergraduateClass);
+    const crossListedByClass = hasGraduateClass && hasUndergraduateClass;
+    const crossListedByNote =
+        isGraduateLevel && !hasUndergraduateClass && hasUndergradCrossListNote(course.notes);
+    const isCrossListedWithUndergrad = crossListedByClass || crossListedByNote;
+    const isGraduateOnly = isGraduateLevel && !isCrossListedWithUndergrad;
+
+    let levelNote: string | undefined;
+    if (crossListedByClass) {
+        levelNote = "此課同時包含大學部與研究所開課班級，屬於合開課程，非研究所限定。";
+    } else if (crossListedByNote) {
+        levelNote = "此課為研究所班級課號，但備註顯示與大學部合開；大學部學生選課時請確認是否應改選對應的大學部課號。";
+    }
+
+    return {
+        isGraduateLevel,
+        isGraduateOnly,
+        isCrossListedWithUndergrad,
+        hasGraduateClass,
+        hasUndergraduateClass,
+        levelNote
+    };
+}
+
 /**
  * Determine whether a course belongs to graduate level using division metadata and class names.
  */
 export function isGraduateCourse(course: Course): boolean {
-    return (
-        course._division === "研究所" ||
-        Boolean(course._divisions?.includes("研究所")) ||
-        (course.class || []).some((cls) => isGraduateClassName(cls.name))
-    );
+    return getCourseLevelInfo(course).isGraduateLevel;
 }
 
 /**
@@ -145,4 +206,253 @@ export function extractProgramCourseIds(program: MicroProgram): {
         return { ids: program.course, sourceField: "course" };
     }
     return { ids: [], sourceField: "missing" };
+}
+
+/**
+ * NTUT department full-name <-> short-name aliases matching upstream department.json.
+ */
+export const DEPARTMENT_ALIAS_MAP: Record<string, string[]> = {
+    "資訊工程": ["資工系", "資工所"],
+    "資工": ["資工系", "資工所"],
+    "電機工程": ["電機系", "電機所"],
+    "電機": ["電機系", "電機所"],
+    "電子工程": ["電子系", "電子所"],
+    "電子": ["電子系", "電子所"],
+    "光電工程": ["光電系", "光電所"],
+    "光電": ["光電系", "光電所"],
+    "機械工程": ["機械系", "機電所"],
+    "機械": ["機械系", "機電所"],
+    "車輛工程": ["車輛系", "車輛所"],
+    "車輛": ["車輛系", "車輛所"],
+    "能源與冷凍空調工程": ["能源冷凍空調系", "能源所"],
+    "能源冷凍空調": ["能源冷凍空調系", "能源所"],
+    "化學工程與生物科技": ["化工系", "化工所", "生化所"],
+    "化學工程": ["化工系", "化工所", "生化所"],
+    "化工與生技": ["化工系", "化工所", "生化所"],
+    "材料及資源工程": ["材資系", "材料所", "資源所"],
+    "材料與資源工程": ["材資系", "材料所", "資源所"],
+    "材資": ["材資系", "材料所", "資源所"],
+    "土木工程": ["土木系", "防災所"],
+    "土木": ["土木系", "防災所"],
+    "分子科學與工程": ["分子系", "高分所"],
+    "分子": ["分子系", "高分所"],
+    "工業工程與管理": ["工管系", "工管所"],
+    "工管": ["工管系", "工管所"],
+    "經營管理": ["經管系", "經管所"],
+    "經管": ["經管系", "經管所"],
+    "資訊與財金管理": ["資財系", "資財所"],
+    "資財": ["資財系", "資財所"],
+    "工業設計": ["工設系", "創新所"],
+    "工設": ["工設系", "創新所"],
+    "建築": ["建築系", "建都所"],
+    "互動設計": ["互動系"],
+    "互動": ["互動系"],
+    "應用英文": ["英文系", "英文所"],
+    "英文": ["英文系", "英文所"],
+    "文化事業發展": ["文發系"],
+    "文發": ["文發系"],
+    "智慧自動化工程": ["智動科"],
+    "智動": ["智動科"],
+    "智慧財產權": ["智財所"],
+    "智財": ["智財所"],
+    "技術及職業教育": ["技職所"],
+    "技職": ["技職所"],
+    "製造科技": ["製科所"],
+    "製科": ["製科所"],
+    "自動化科技": ["自動化所"],
+    "自動化": ["自動化所"],
+    "環境工程與管理": ["環境所"],
+    "環工": ["環境所"],
+    "太空系統工程": ["太空所"],
+    "太空": ["太空所"],
+    "通識教育中心": ["通識中心"],
+    "通識": ["通識中心"],
+    "人文與社會科學學院": ["人文與社會科學學院"],
+    "人社學院": ["人文與社會科學學院"]
+};
+
+function stripDepartmentSuffix(name: string): string {
+    return name.replace(/(?:學士學位學程|碩士學位學程|博士學位學程|學位學程|研究所|學系|學科|系|所|科)$/u, "").trim();
+}
+
+/**
+ * Expand a department query into equivalent NTUT department.json tokens,
+ * respecting explicit 系 / 所 suffix specificity when present.
+ */
+export function expandDepartmentQuery(query: string): string[] {
+    const trimmed = (query || "").trim();
+    if (!trimmed) return [];
+
+    const wantsDept = /(?:學系|系|學科|科)$/u.test(trimmed);
+    const wantsInst = /(?:研究所|所)$/u.test(trimmed);
+    const stem = stripDepartmentSuffix(trimmed);
+
+    const out = new Set<string>([trimmed]);
+    const aliases = DEPARTMENT_ALIAS_MAP[trimmed] || DEPARTMENT_ALIAS_MAP[stem];
+    if (aliases) {
+        if (wantsDept && !wantsInst) {
+            const deptOnly = aliases.filter((a) => /[系科]$/u.test(a));
+            for (const a of deptOnly.length > 0 ? deptOnly : aliases) out.add(a);
+        } else if (wantsInst && !wantsDept) {
+            const instOnly = aliases.filter((a) => /所$/u.test(a));
+            for (const a of instOnly.length > 0 ? instOnly : aliases) out.add(a);
+        } else {
+            for (const a of aliases) out.add(a);
+        }
+    }
+
+    return Array.from(out);
+}
+
+/**
+ * Match a department.json entry against a user query supporting full names and short aliases.
+ */
+export function matchesDepartment(
+    dep: { name?: string; category?: string; class?: Array<{ name?: string }> },
+    query: string
+): boolean {
+    const tokens = expandDepartmentQuery(query).map((t) => t.toLowerCase());
+    if (tokens.length === 0) return false;
+
+    const depName = (dep.name || "").toLowerCase();
+    const depCategory = (dep.category || "").toLowerCase();
+    const classNames = (dep.class || []).map((c) => (c.name || "").toLowerCase());
+
+    return tokens.some(
+        (tok) =>
+            depName.includes(tok) ||
+            depCategory.includes(tok) ||
+            classNames.some((cn) => cn.includes(tok))
+    );
+}
+
+/**
+ * Determine whether two department strings refer to the same NTUT department (e.g. '資訊工程系' vs '資工系' / '資工').
+ */
+export function departmentsReferToSame(deptA: string, deptB: string): boolean {
+    const a = (deptA || "").trim();
+    const b = (deptB || "").trim();
+    if (!a || !b) return false;
+    if (a.includes(b) || b.includes(a)) return true;
+
+    const expandStems = (s: string): Set<string> => {
+        const result = new Set<string>();
+        const stem = stripDepartmentSuffix(s);
+        if (stem) result.add(stem.toLowerCase());
+        for (const tok of expandDepartmentQuery(s)) {
+            result.add(tok.toLowerCase());
+            const tokStem = stripDepartmentSuffix(tok);
+            if (tokStem) result.add(tokStem.toLowerCase());
+        }
+        return result;
+    };
+
+    const stemsA = expandStems(a);
+    const stemsB = expandStems(b);
+    for (const s of stemsA) {
+        if (stemsB.has(s)) return true;
+        for (const t of stemsB) {
+            if (s.length >= 2 && t.length >= 2 && (s.includes(t) || t.includes(s))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const DAY_KEY_MAP: Record<string, string> = {
+    sun: "sun",
+    sunday: "sun",
+    "日": "sun",
+    "星期日": "sun",
+    "星期天": "sun",
+    "週日": "sun",
+    "周日": "sun",
+    mon: "mon",
+    monday: "mon",
+    "一": "mon",
+    "星期一": "mon",
+    "週一": "mon",
+    "周一": "mon",
+    tue: "tue",
+    tues: "tue",
+    tuesday: "tue",
+    "二": "tue",
+    "星期二": "tue",
+    "週二": "tue",
+    "周二": "tue",
+    wed: "wed",
+    wednesday: "wed",
+    "三": "wed",
+    "星期三": "wed",
+    "週三": "wed",
+    "周三": "wed",
+    thu: "thu",
+    thur: "thu",
+    thurs: "thu",
+    thursday: "thu",
+    "四": "thu",
+    "星期四": "thu",
+    "週四": "thu",
+    "周四": "thu",
+    fri: "fri",
+    friday: "fri",
+    "五": "fri",
+    "星期五": "fri",
+    "週五": "fri",
+    "周五": "fri",
+    sat: "sat",
+    saturday: "sat",
+    "六": "sat",
+    "星期六": "sat",
+    "週六": "sat",
+    "周六": "sat"
+};
+
+/**
+ * Normalize a day->periods map to lowercase 3-letter day keys and trimmed uppercase string periods.
+ */
+export function normalizeTimeSlotsMap(slots: Record<string, any> | undefined): Record<string, string[]> {
+    const normalized: Record<string, string[]> = {};
+    if (!slots || typeof slots !== "object") return normalized;
+
+    for (const [rawDay, rawPeriods] of Object.entries(slots)) {
+        const dayKey = DAY_KEY_MAP[rawDay.trim().toLowerCase()] || rawDay.trim().toLowerCase();
+        if (!Array.isArray(rawPeriods)) continue;
+        const periods = rawPeriods
+            .map((p) => String(p).trim().toUpperCase())
+            .filter((p) => p.length > 0);
+        if (!normalized[dayKey]) {
+            normalized[dayKey] = [];
+        }
+        for (const p of periods) {
+            if (!normalized[dayKey].includes(p)) {
+                normalized[dayKey].push(p);
+            }
+        }
+    }
+    return normalized;
+}
+
+/**
+ * Match upstream course language values ('', '英語', '中英雙語') against user queries
+ * including '中文', '英語', 'English', 'EMI', '雙語', etc.
+ */
+export function matchesLanguage(rawLanguage: string | undefined, query: string): boolean {
+    const raw = (rawLanguage || "").trim();
+    const q = (query || "").trim();
+    if (!q) return true;
+    const ql = q.toLowerCase();
+
+    if (["中文", "國語", "華語", "chinese", "zh", "zh-tw", "zh_tw"].includes(ql)) {
+        return raw === "" || raw.includes("中");
+    }
+    if (["英語", "英文", "全英語", "全英文", "emi", "english", "en"].includes(ql)) {
+        return raw.includes("英") || raw.toLowerCase().includes("english");
+    }
+    if (["雙語", "中英雙語", "bilingual"].includes(ql)) {
+        return raw.includes("雙語") || raw.toLowerCase().includes("bilingual");
+    }
+
+    return raw.toLowerCase().includes(ql);
 }

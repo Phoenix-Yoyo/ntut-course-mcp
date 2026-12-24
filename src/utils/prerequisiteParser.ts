@@ -7,6 +7,7 @@ import {
     ParsedPrerequisiteItem,
     PrerequisiteType
 } from "../types/index.js";
+import { departmentsReferToSame } from "./courseHelpers.js";
 
 interface StudentProfile {
     department?: string;
@@ -59,89 +60,136 @@ export class PrerequisiteParser {
 
         for (const rule of parsedRules) {
             // Audit against taken courses if rule specifies course candidates
-            if (rule.course_candidates && rule.course_candidates.length > 0) {
-                if (takenCourses.length === 0) {
-                    rule.is_satisfied = undefined;
-                    rule.satisfaction_reason = "尚未提供已修課程清單，無法自動驗證先修是否達成。";
-                    if (rule.type === "HARD_PREREQUISITE") hasMediumRisk = true;
-                    if (rule.type === "RECOMMENDED_BACKGROUND") hasLowRisk = true;
-                } else {
-                    const matchedCandidates = rule.course_candidates.filter((candidate) => {
-                        const normCandidate = this.normalizeCourseName(candidate);
-                        for (const taken of normalizedTaken) {
-                            if (taken.includes(normCandidate) || normCandidate.includes(taken)) {
-                                return true;
+            if (rule.type === "HARD_PREREQUISITE" || rule.type === "RECOMMENDED_BACKGROUND") {
+                if (rule.course_candidates && rule.course_candidates.length > 0) {
+                    if (takenCourses.length === 0) {
+                        rule.is_satisfied = undefined;
+                        rule.satisfaction_reason = "尚未提供已修課程清單，無法自動驗證先修是否達成。";
+                        if (rule.type === "HARD_PREREQUISITE") hasMediumRisk = true;
+                        if (rule.type === "RECOMMENDED_BACKGROUND") hasLowRisk = true;
+                    } else {
+                        const matchedCandidates = rule.course_candidates.filter((candidate) => {
+                            const normCandidate = this.normalizeCourseName(candidate);
+                            if (!normCandidate) return false;
+                            for (const taken of normalizedTaken) {
+                                if (!taken) continue;
+                                if (taken.includes(normCandidate) || normCandidate.includes(taken)) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        });
+
+                        const isOr = rule.logic_operator === "OR";
+                        const isPassed = isOr
+                            ? matchedCandidates.length > 0
+                            : matchedCandidates.length === rule.course_candidates.length;
+
+                        rule.is_satisfied = isPassed;
+                        if (isPassed) {
+                            rule.satisfaction_reason = `已滿足先修條件 (已修習: ${matchedCandidates.join(", ")})`;
+                        } else {
+                            const missing = isOr
+                                ? rule.course_candidates.join(" 或 ")
+                                : rule.course_candidates
+                                      .filter((c) => !matchedCandidates.includes(c))
+                                      .join(", ");
+                            rule.satisfaction_reason = `未滿足先修條件：缺漏【${missing}】`;
+
+                            if (rule.type === "HARD_PREREQUISITE") {
+                                unmetRequirements.push(`未滿足先修科目要求：需修畢【${missing}】`);
+                                hasHighRisk = true;
+                            } else {
+                                hasLowRisk = true;
                             }
                         }
-                        return false;
-                    });
-
-                    const isOr = rule.logic_operator === "OR";
-                    const isPassed = isOr
-                        ? matchedCandidates.length > 0
-                        : matchedCandidates.length === rule.course_candidates.length;
-
-                    rule.is_satisfied = isPassed;
-                    if (isPassed) {
-                        rule.satisfaction_reason = `已滿足先修條件 (已修習: ${matchedCandidates.join(", ")})`;
-                    } else {
-                        const missing = isOr
-                            ? rule.course_candidates.join(" 或 ")
-                            : rule.course_candidates
-                                  .filter((c) => !matchedCandidates.includes(c))
-                                  .join(", ");
-                        rule.satisfaction_reason = `未滿足先修條件：缺漏【${missing}】`;
-
-                        if (rule.type === "HARD_PREREQUISITE") {
-                            unmetRequirements.push(`未滿足先修科目要求：需修畢【${missing}】`);
-                            hasHighRisk = true;
-                        } else {
-                            hasLowRisk = true;
-                        }
                     }
+                } else {
+                    rule.is_satisfied = undefined;
+                    rule.satisfaction_reason = "請人工核對原始備註以確認先修規定。";
+                    if (rule.type === "HARD_PREREQUISITE") hasMediumRisk = true;
+                    if (rule.type === "RECOMMENDED_BACKGROUND") hasLowRisk = true;
                 }
             }
 
-            // Audit department restrictions
-            if (rule.type === "DEPARTMENT_RESTRICTION" && studentProfile?.department) {
-                const target = rule.target_restriction || "";
-                const isStudentDept =
-                    studentProfile.department.includes(target) ||
-                    target.includes(studentProfile.department);
+            if (rule.type === "CO_REQUISITE") {
+                hasMediumRisk = true;
+            }
 
-                if (rule.raw_clause.includes("非") || rule.raw_clause.includes("請勿選修")) {
-                    if (isStudentDept) {
-                        rule.is_satisfied = false;
-                        rule.satisfaction_reason = `身分不符：該課程排除 ${target} 學生。`;
-                        unmetRequirements.push(rule.satisfaction_reason);
-                        hasHighRisk = true;
-                    } else {
-                        rule.is_satisfied = true;
-                    }
+            // Audit department restrictions
+            if (rule.type === "DEPARTMENT_RESTRICTION") {
+                if (!studentProfile?.department) {
+                    rule.is_satisfied = undefined;
+                    rule.satisfaction_reason = "尚未提供學生系所資料，無法自動驗證系所限制。";
+                    hasMediumRisk = true;
                 } else {
-                    if (!isStudentDept) {
-                        rule.is_satisfied = false;
-                        rule.satisfaction_reason = `身分不符：該課程限定【${target}】，學生所屬系所為【${studentProfile.department}】`;
-                        unmetRequirements.push(rule.satisfaction_reason);
-                        hasHighRisk = true;
+                    const target = rule.target_restriction || "";
+                    const isSelfDeptRule = target.includes("本系") || rule.raw_clause.includes("本系") || rule.raw_clause.includes("外系");
+                    const isStudentDept = isSelfDeptRule
+                        ? (course.class || []).some((cls) => departmentsReferToSame(studentProfile.department!, cls.name))
+                        : departmentsReferToSame(studentProfile.department, target);
+
+                    const isExclusion =
+                        rule.raw_clause.includes("非") ||
+                        rule.raw_clause.includes("外系生請勿") ||
+                        rule.raw_clause.includes("外系不得") ||
+                        rule.raw_clause.includes("請勿選修") ||
+                        rule.raw_clause.includes("不得選修") ||
+                        rule.raw_clause.includes("不開放");
+
+                    if (isExclusion && !rule.raw_clause.includes("非本系") && !rule.raw_clause.includes("外系")) {
+                        if (isStudentDept) {
+                            rule.is_satisfied = false;
+                            rule.satisfaction_reason = `身分不符：該課程排除 ${target || "指定系所"} 學生。`;
+                            unmetRequirements.push(rule.satisfaction_reason);
+                            hasHighRisk = true;
+                        } else {
+                            rule.is_satisfied = true;
+                        }
                     } else {
-                        rule.is_satisfied = true;
+                        if (!isStudentDept) {
+                            rule.is_satisfied = false;
+                            rule.satisfaction_reason = isSelfDeptRule
+                                ? `身分不符：此課程限本系修習，學生所屬系所為【${studentProfile.department}】`
+                                : `身分不符：該課程限定【${target}】，學生所屬系所為【${studentProfile.department}】`;
+                            unmetRequirements.push(rule.satisfaction_reason);
+                            hasHighRisk = true;
+                        } else {
+                            rule.is_satisfied = true;
+                        }
                     }
                 }
             }
 
             // Audit grade/division restrictions
-            if (rule.type === "GRADE_RESTRICTION" && studentProfile?.grade) {
-                if (rule.raw_clause.includes("大三以上") && studentProfile.grade.includes("大一")) {
-                    rule.is_satisfied = false;
-                    rule.satisfaction_reason = "年級不符：此課程限大三以上修習。";
-                    unmetRequirements.push(rule.satisfaction_reason);
-                    hasHighRisk = true;
+            if (rule.type === "GRADE_RESTRICTION") {
+                if (!studentProfile?.grade) {
+                    rule.is_satisfied = undefined;
+                    rule.satisfaction_reason = "尚未提供學生年級／學制資料，無法自動驗證年級限制。";
+                    hasMediumRisk = true;
+                } else {
+                    const gradeCheck = this.evaluateGradeRestriction(rule.raw_clause, rule.target_restriction || "", studentProfile.grade);
+                    if (gradeCheck === false) {
+                        rule.is_satisfied = false;
+                        rule.satisfaction_reason = `年級／學制不符：${rule.raw_clause}（學生年級：${studentProfile.grade}）`;
+                        unmetRequirements.push(rule.satisfaction_reason);
+                        hasHighRisk = true;
+                    } else if (gradeCheck === true) {
+                        rule.is_satisfied = true;
+                    } else {
+                        rule.is_satisfied = undefined;
+                        rule.satisfaction_reason = "請人工核對年級／學制限制。";
+                        hasMediumRisk = true;
+                    }
                 }
             }
 
             if (rule.type === "ENROLLMENT_RESTRICTION") {
                 hasMediumRisk = true;
+            }
+
+            if (rule.type === "GENERAL_NOTE") {
+                hasLowRisk = true;
             }
         }
 
@@ -202,7 +250,24 @@ export class PrerequisiteParser {
             }
             if (isFalsePositive) continue;
 
-            // 1. HARD PREREQUISITE (先修 / 擋修)
+            // 1. RECOMMENDED BACKGROUND (建議先修 / 建議具備基礎) - MUST precede HARD_PREREQUISITE
+            const recMatch = clause.match(
+                /(?:建議先修|建議具備|建議修過|修過.+?為佳|修過.+?佳|具備.+?基礎為佳)[:：\s]*([^\n;。]*)/
+            );
+            if (recMatch) {
+                const candidates = this.extractCourseNames(recMatch[1] || clause);
+                rules.push({
+                    type: "RECOMMENDED_BACKGROUND",
+                    raw_clause: clause,
+                    course_candidates: candidates.length > 0 ? candidates : undefined,
+                    description: candidates.length > 0
+                        ? `建議先修背景：建議具備 ${candidates.join("、")} 基礎`
+                        : `建議先修背景：${clause}`
+                });
+                continue;
+            }
+
+            // 2. HARD PREREQUISITE (先修 / 擋修)
             const hardPrereqMatch =
                 clause.match(/(?:先修科目|先修課程|先修條件|需先修|須先修|應先修|先修|修過|修畢)[:：\s]*([^\n;。]+)/) ||
                 clause.match(/(?:未修過|未修習|未通過)([^，,。\n;；]+)(?:者不得選修|擋修|不予選修|不得選修)/) ||
@@ -227,19 +292,6 @@ export class PrerequisiteParser {
                 continue;
             }
 
-            // 2. RECOMMENDED BACKGROUND (建議先修 / 建議具備基礎)
-            const recMatch = clause.match(/(?:建議先修|建議具備|修過.*為佳|修過.*佳|具備.*基礎為佳)[:：\s]*([^\n;。]+)/);
-            if (recMatch) {
-                const candidates = this.extractCourseNames(recMatch[1] || clause);
-                rules.push({
-                    type: "RECOMMENDED_BACKGROUND",
-                    raw_clause: clause,
-                    course_candidates: candidates,
-                    description: `建議先修背景：建議具備 ${candidates.join("、")} 基礎`
-                });
-                continue;
-            }
-
             // 3. CO-REQUISITE (同時修習 / 須併選)
             const coMatch = clause.match(/(?:需同時修習|須併選|併選|同時修習|須同時選修)[:：\s]*([^\n;。]+)/);
             if (coMatch) {
@@ -247,17 +299,19 @@ export class PrerequisiteParser {
                 rules.push({
                     type: "CO_REQUISITE",
                     raw_clause: clause,
-                    course_candidates: candidates,
+                    course_candidates: candidates.length > 0 ? candidates : undefined,
                     description: `併修規定：需同時修習 ${candidates.join(" 與 ")}`
                 });
                 continue;
             }
 
+            let matchedStructuredRule = false;
+
             // 4. DEPARTMENT RESTRICTION (系所限制)
             const deptMatch =
                 clause.match(/(?:限|僅限|只開放)([^，,。\n;；]*(?:系|所|學院|學程|專班))(?:學生)?(?:選修|修習)?/) ||
                 clause.match(/(?:非|不開放)([^，,。\n;；]*(?:系|所))(?:學生)?(?:請勿|不得)選修/) ||
-                clause.match(/(限本系|限本系生|非本系請勿選修|外系生請勿選修)/);
+                clause.match(/(限本系|限本系生|非本系請勿選修|外系生請勿選修|外系不得選修)/);
 
             if (deptMatch) {
                 rules.push({
@@ -266,13 +320,13 @@ export class PrerequisiteParser {
                     target_restriction: deptMatch[1],
                     description: `系所選課限制：${deptMatch[0]}`
                 });
-                continue;
+                matchedStructuredRule = true;
             }
 
-            // 5. GRADE RESTRICTION (年級限制)
+            // 5. GRADE RESTRICTION (年級限制) - require explicit restriction or prohibition keyword
             const gradeMatch =
-                clause.match(/(?:限|僅限)?(大[一二三四]|碩[一二三]|博[一二三]|大[三四]以上|大學部|研究所|碩士班|博士班)(?:學生)?(?:選修|修讀)?/) ||
-                clause.match(/(大學部不得選修|研究所不得選修|碩士班不得選修)/);
+                clause.match(/(?:限|僅限|只限|只開放|僅開放)[^，,。\n;；]{0,6}?(大[一二三四]以上|大[一二三四]|碩[一二三]以上|碩[一二三]|博[一二三]|大學部|研究所|碩士班|博士班)(?:學生|同學)?(?:選修|修讀|修習)?/) ||
+                clause.match(/(大學部|研究所|碩士班|博士班|大[一二三四])(?:學生|同學)?(?:不得|請勿|禁止|不開放)(?:選修|修讀|修習)/);
 
             if (gradeMatch) {
                 rules.push({
@@ -281,8 +335,10 @@ export class PrerequisiteParser {
                     target_restriction: gradeMatch[1] || gradeMatch[0],
                     description: `年級/學制選課限制：${gradeMatch[0]}`
                 });
-                continue;
+                matchedStructuredRule = true;
             }
+
+            if (matchedStructuredRule) continue;
 
             // 6. ENROLLMENT RESTRICTION (加簽 / 授權碼)
             if (/(?:授權碼|人工加簽|不接受加簽|第一週未到視同放棄)/.test(clause)) {
@@ -337,6 +393,67 @@ export class PrerequisiteParser {
         }
 
         return names;
+    }
+
+    private static parseStudentGradeRank(grade: string): number | null {
+        const g = (grade || "").trim();
+        const exactMap: Record<string, number> = {
+            "大一": 1,
+            "大二": 2,
+            "大三": 3,
+            "大四": 4,
+            "碩一": 5,
+            "碩二": 6,
+            "碩三": 7,
+            "博一": 8,
+            "博二": 9,
+            "博三": 10
+        };
+        for (const [k, v] of Object.entries(exactMap)) {
+            if (g.includes(k)) return v;
+        }
+        if (g.includes("博士")) return 8;
+        if (g.includes("碩士") || g.includes("研究所") || g.includes("研")) return 5;
+        if (g.includes("大學")) return 1;
+        return null;
+    }
+
+    private static evaluateGradeRestriction(
+        rawClause: string,
+        target: string,
+        studentGrade: string
+    ): boolean | undefined {
+        const rank = this.parseStudentGradeRank(studentGrade);
+        if (rank === null) return undefined;
+
+        const isProhibition = /(?:不得|請勿|禁止|不開放)/.test(rawClause);
+        if (isProhibition) {
+            if (target.includes("大學部") || rawClause.includes("大學部不得") || rawClause.includes("大學部請勿")) {
+                return rank >= 5;
+            }
+            if (target.includes("研究所") || target.includes("碩士") || rawClause.includes("研究所不得")) {
+                return rank <= 4;
+            }
+            if (target.includes("博士")) {
+                return rank <= 7;
+            }
+            const tRank = this.parseStudentGradeRank(target);
+            if (tRank !== null) return rank !== tRank;
+            return undefined;
+        }
+
+        const minMatch = target.match(/(大[一二三四]|碩[一二三]|博[一二三])以上/);
+        if (minMatch) {
+            const minRank = this.parseStudentGradeRank(minMatch[1]);
+            return minRank !== null ? rank >= minRank : undefined;
+        }
+        if (target === "大學部") return rank <= 4;
+        if (target === "研究所" || target === "碩士班") return rank >= 5;
+        if (target === "博士班") return rank >= 8;
+
+        const exactRank = this.parseStudentGradeRank(target);
+        if (exactRank !== null) return rank === exactRank;
+        return undefined;
     }
 
     private static normalizeCourseName(name: string): string {

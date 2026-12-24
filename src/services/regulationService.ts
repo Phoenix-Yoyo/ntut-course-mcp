@@ -127,6 +127,7 @@ export class RegulationService {
                 this.lastError = null;
                 return this.cache;
             }
+            this.lastError = `上游法規網頁解析筆數異常（僅解析出 ${parsed.length} 條，低於預期門檻 50 條），可能網頁格式已異動。`;
         } catch (err: any) {
             this.lastError = err.message || String(err);
         }
@@ -135,6 +136,8 @@ export class RegulationService {
         if (!this.cache || this.cache.length === 0) {
             this.cache = FALLBACK_REGULATIONS;
             this.lastFetchTime = Date.now();
+            this.lastFetchSource = "fallback";
+        } else if (forceRefresh) {
             this.lastFetchSource = "fallback";
         }
 
@@ -242,7 +245,13 @@ export class RegulationService {
     /**
      * Get details and download URLs for a specific regulation by ID or name
      */
-    public async getRegulationDetails(idOrName: string): Promise<AcademicRegulation> {
+    public async getRegulationDetails(idOrName: string): Promise<
+        AcademicRegulation & {
+            multiple_matches_found?: boolean;
+            other_matches?: Array<{ id: string; name: string; unit: string }>;
+            warning?: string;
+        }
+    > {
         if (!idOrName || !idOrName.trim()) {
             throw new RegulationNotFoundError(idOrName || "");
         }
@@ -268,8 +277,16 @@ export class RegulationService {
         if (partialNameMatches.length === 1) {
             return partialNameMatches[0];
         } else if (partialNameMatches.length > 1) {
-            // Pick most specific match or top match
-            return partialNameMatches[0];
+            return {
+                ...partialNameMatches[0],
+                multiple_matches_found: true,
+                other_matches: partialNameMatches.slice(1).map((r) => ({
+                    id: r.id,
+                    name: r.name,
+                    unit: r.unit
+                })),
+                warning: `關鍵字「${query}」共符合 ${partialNameMatches.length} 條教務法規，目前回傳第一筆 [${partialNameMatches[0].id}] ${partialNameMatches[0].name}；其餘相符法規已列於 other_matches，建議改傳精確法規編號。`
+            };
         }
 
         // If not found, gather candidate suggestions

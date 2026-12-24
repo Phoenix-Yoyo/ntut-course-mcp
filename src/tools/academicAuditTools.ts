@@ -9,8 +9,8 @@ import { ValidationError } from "../types/errors.js";
 import {
     findMatchingCourses,
     findMatchingCoursesInLatestSemester,
-    isExtensionCourse,
-    isGraduateCourse
+    getCourseLevelInfo,
+    isExtensionCourse
 } from "../utils/courseHelpers.js";
 
 export const academicAuditTools: ToolDefinition[] = [
@@ -114,6 +114,41 @@ export const academicAuditTools: ToolDefinition[] = [
             }
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
+
+            // Resolve any course codes/IDs inside taken_courses to their zh/en names
+            const rawTaken: string[] = Array.isArray(taken_courses) ? taken_courses : [];
+            const effectiveTaken: string[] = [];
+            const unresolvedCodes: string[] = [];
+
+            for (const entry of rawTaken) {
+                if (typeof entry !== "string" || !entry.trim()) continue;
+                effectiveTaken.push(entry);
+                const matches = findMatchingCourses(courses, entry);
+                if (matches.length > 0) {
+                    const m = matches[0];
+                    if (m.name?.zh) effectiveTaken.push(m.name.zh);
+                    if (m.name?.en) effectiveTaken.push(m.name.en);
+                } else if (/^[A-Za-z0-9]{6,8}$/.test(entry.trim())) {
+                    unresolvedCodes.push(entry);
+                }
+            }
+
+            if (unresolvedCodes.length > 0) {
+                try {
+                    const allCourses = await defaultCourseService.getAllCourses();
+                    for (const entry of unresolvedCodes) {
+                        const matches = findMatchingCourses(allCourses, entry);
+                        if (matches.length > 0) {
+                            const m = matches[0];
+                            if (m.name?.zh) effectiveTaken.push(m.name.zh);
+                            if (m.name?.en) effectiveTaken.push(m.name.en);
+                        }
+                    }
+                } catch {
+                    // Non-fatal: continue with semester-resolved names
+                }
+            }
+
             const audits = [];
             const warnings: string[] = [];
             let totalWarnings = 0;
@@ -140,7 +175,7 @@ export const academicAuditTools: ToolDefinition[] = [
                 }
 
                 for (const c of matches) {
-                    const audit = PrerequisiteParser.auditCourse(c, taken_courses || [], student_profile);
+                    const audit = PrerequisiteParser.auditCourse(c, effectiveTaken, student_profile);
                     if (audit.risk_level !== "NONE") {
                         totalWarnings++;
                     }
@@ -208,6 +243,7 @@ export const academicAuditTools: ToolDefinition[] = [
                 }
 
                 for (const course of matches) {
+                    const level = getCourseLevelInfo(course);
                     results.push({
                         id: course.id,
                         code: course.code,
@@ -216,7 +252,10 @@ export const academicAuditTools: ToolDefinition[] = [
                         division: course._division,
                         divisions: course._divisions,
                         is_extension_division: isExtensionCourse(course),
-                        is_graduate_level: isGraduateCourse(course),
+                        is_graduate_level: level.isGraduateLevel,
+                        is_graduate_only: level.isGraduateOnly,
+                        is_cross_listed_with_undergrad: level.isCrossListedWithUndergrad,
+                        ...(level.levelNote ? { level_note: level.levelNote } : {}),
                         classes: (course.class || []).map((cls) => cls.name).join(", "),
                         ...(matches.length > 1
                             ? {

@@ -31,6 +31,14 @@ export class ApiClient {
     }
 
     /**
+     * Clear in-memory endpoint and semester list cache
+     */
+    public clearCache(): void {
+        this.cache.clear();
+        this.availableSemestersCache = [];
+    }
+
+    /**
      * Clear timer on shutdown
      */
     public destroy() {
@@ -189,11 +197,13 @@ export class ApiClient {
                             }
                         })
                     );
-                    const deptPath = `/${latestYear}/${sem}/department.json`;
-                    try {
-                        const deptRes = await axios.get(`${BASE_URL}${deptPath}`, { timeout: 15000 });
-                        this.cache.set(deptPath, { timestamp: Date.now(), data: deptRes.data });
-                    } catch {}
+                    for (const metaFile of ["department.json", "mprogram.json"]) {
+                        const metaPath = `/${latestYear}/${sem}/${metaFile}`;
+                        try {
+                            const metaRes = await axios.get(`${BASE_URL}${metaPath}`, { timeout: 15000 });
+                            this.cache.set(metaPath, { timestamp: Date.now(), data: metaRes.data });
+                        } catch {}
+                    }
                 }
             }
 

@@ -14,7 +14,8 @@ import {
     extractProgramCourseIds,
     findMatchingCourses,
     findMatchingCoursesInLatestSemester,
-    getCourseTypeLabel
+    getCourseTypeLabel,
+    matchesDepartment
 } from "../utils/courseHelpers.js";
 
 const COURSE_DATASETS = [
@@ -30,6 +31,13 @@ export class CourseService {
 
     constructor(apiClient: ApiClient = defaultApiClient) {
         this.apiClient = apiClient;
+    }
+
+    /**
+     * Clear aggregated historical courses cache
+     */
+    public clearAllCoursesCache(): void {
+        this.allCoursesCache = null;
     }
 
     /**
@@ -185,13 +193,7 @@ export class CourseService {
             return deps;
         }
 
-        const kw = keyword.toLowerCase();
-        const filtered = deps.filter(
-            (d: any) =>
-                (d.name && d.name.toLowerCase().includes(kw)) ||
-                (d.category && d.category.toLowerCase().includes(kw)) ||
-                (d.class && d.class.some((c: any) => c.name && c.name.toLowerCase().includes(kw)))
-        );
+        const filtered = deps.filter((d: any) => matchesDepartment(d, keyword));
 
         if (filtered.length === 0) {
             throw new DepartmentNotFoundError(keyword, year, sem);
@@ -208,6 +210,10 @@ export class CourseService {
         const programs = await this.apiClient.fetchJson(programPath, { allow404: true });
 
         if (!programs || !Array.isArray(programs)) {
+            const availableSems = await this.apiClient.getAvailableSemesters();
+            if (availableSems.length > 0 && !availableSems.includes(`${year}/${sem}`)) {
+                throw new SemesterNotFoundError(year, sem, availableSems);
+            }
             throw new ProgramNotFoundError(undefined, year, sem);
         }
 
@@ -229,16 +235,36 @@ export class CourseService {
         matched_course_count: number;
         unmatched_course_ids?: string[];
         note?: string;
+        multiple_programs_matched?: boolean;
+        other_matched_programs?: Array<{ id: string; name: string }>;
+        warning?: string;
         courses: Partial<Course>[];
     }> {
         const programs = await this.getPrograms(year, sem);
-        const program = programs.find(
-            (p) => p.id === programIdOrName || (p.name && p.name.includes(programIdOrName))
-        );
+        const query = programIdOrName.trim();
+        const queryUpper = query.toUpperCase();
+        const queryLower = query.toLowerCase();
+
+        const exactIdMatch = programs.find((p) => p.id && p.id.toUpperCase() === queryUpper);
+        const exactNameMatch = !exactIdMatch ? programs.find((p) => p.name && p.name.trim() === query) : undefined;
+        const partialMatches =
+            !exactIdMatch && !exactNameMatch
+                ? programs.filter((p) => p.name && p.name.toLowerCase().includes(queryLower))
+                : [];
+
+        const program = exactIdMatch || exactNameMatch || partialMatches[0];
 
         if (!program) {
             throw new ProgramNotFoundError(programIdOrName, year, sem);
         }
+
+        const isMultiple = partialMatches.length > 1;
+        const otherMatchedPrograms = isMultiple
+            ? partialMatches.slice(1).map((p) => ({ id: p.id, name: p.name }))
+            : undefined;
+        const warning = isMultiple
+            ? `關鍵字「${query}」共符合 ${partialMatches.length} 個微學程，目前回傳第一筆 [${program.id}] ${program.name}；其餘相符項目已列於 other_matched_programs，建議改傳精確微學程代碼。`
+            : undefined;
 
         const { ids, sourceField } = extractProgramCourseIds(program);
         const courses = await this.getSemesterCourses(year, sem);
@@ -269,6 +295,13 @@ export class CourseService {
             matched_course_count: matched.length,
             ...(unmatchedCourseIds.length > 0 ? { unmatched_course_ids: unmatchedCourseIds } : {}),
             ...(note ? { note } : {}),
+            ...(isMultiple
+                ? {
+                      multiple_programs_matched: true,
+                      other_matched_programs: otherMatchedPrograms,
+                      warning
+                  }
+                : {}),
             courses: matched.map((c) => ({
                 id: c.id,
                 code: c.code,

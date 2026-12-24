@@ -21,8 +21,8 @@ export const internationalTools: ToolDefinition[] = [
         },
         handler: async (args: any) => {
             const { score } = args;
-            if (typeof score !== "number" || score < 0 || score > 100) {
-                throw new ValidationError("score", "成績必須介於 0 到 100 之間。");
+            if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 100) {
+                throw new ValidationError("score", "成績必須為介於 0 到 100 之間的有效數值。");
             }
 
             let gpa43 = 0,
@@ -95,27 +95,107 @@ export const internationalTools: ToolDefinition[] = [
         },
         handler: async (args: any) => {
             const { conversion_rate, categories } = args;
-            if (typeof conversion_rate !== "number" || !categories || typeof categories !== "object") {
-                throw new ValidationError("conversion_rate/categories", "請提供有效之 conversion_rate 數值與 categories 分類物件。");
+            if (
+                typeof conversion_rate !== "number" ||
+                !Number.isFinite(conversion_rate) ||
+                conversion_rate <= 0 ||
+                !categories ||
+                typeof categories !== "object" ||
+                Array.isArray(categories)
+            ) {
+                throw new ValidationError("conversion_rate/categories", "請提供大於 0 的有效 conversion_rate 數值與 categories 分類物件。");
             }
 
             const allCourses = await defaultCourseService.getAllCourses();
             const results: Record<string, any> = {};
             let grandTotalECTS = 0;
 
+            const seenById = new Map<string, { category: string; input: string; code: string; id?: string; name: string }>();
+            const seenByCode = new Map<string, { category: string; input: string; code: string; id?: string; name: string }>();
+            const seenByName = new Map<string, { category: string; input: string; code: string; name: string }>();
+            const warnings: string[] = [];
+            const duplicatedExcluded: Array<Record<string, any>> = [];
+
             for (const cat of Object.keys(categories)) {
                 const codes = categories[cat];
                 if (!Array.isArray(codes)) continue;
 
                 let catTW = 0;
-                const catCourses = [];
+                const catCourses: any[] = [];
 
                 for (const code of codes) {
                     const course = findMatchingCourses(allCourses, code)[0];
                     if (course) {
+                        const idKey = course.id ? course.id.trim().toUpperCase() : "";
+                        const codeKey = course.code ? course.code.trim().toUpperCase() : "";
+                        const existing =
+                            (idKey ? seenById.get(idKey) : undefined) ||
+                            (codeKey ? seenByCode.get(codeKey) : undefined);
+
+                        if (existing) {
+                            const reason = `課程「${course.name.zh}」（輸入: ${code}，code: ${course.code}${course.id ? `, id: ${course.id}` : ""}）與分類「${existing.category}」已計入之項目（輸入: ${existing.input}）重複，已排除不重複計入 ECTS。`;
+                            catCourses.push({
+                                input: code,
+                                id: course.id,
+                                code: course.code,
+                                name: course.name.zh,
+                                tw_credits: 0,
+                                ects: 0,
+                                sem: course._yearSem,
+                                status: "DUPLICATE_EXCLUDED",
+                                duplicate_of: {
+                                    category: existing.category,
+                                    input: existing.input,
+                                    code: existing.code,
+                                    id: existing.id
+                                },
+                                reason
+                            });
+                            duplicatedExcluded.push({
+                                input: code,
+                                id: course.id,
+                                code: course.code,
+                                name: course.name.zh,
+                                category: cat,
+                                duplicate_of_category: existing.category,
+                                duplicate_of_input: existing.input,
+                                reason
+                            });
+                            warnings.push(reason);
+                            continue;
+                        }
+
+                        const entry = {
+                            category: cat,
+                            input: code,
+                            code: course.code,
+                            id: course.id,
+                            name: course.name.zh
+                        };
+                        if (idKey) seenById.set(idKey, entry);
+                        if (codeKey) seenByCode.set(codeKey, entry);
+
+                        const normName = (course.name?.zh || "").replace(/\s+/g, "");
+                        if (normName) {
+                            const prev = seenByName.get(normName);
+                            if (prev && prev.code.toUpperCase() !== codeKey) {
+                                warnings.push(
+                                    `同名課程提醒：分類「${cat}」的「${course.name.zh}」(${course.code}) 與分類「${prev.category}」的「${prev.name}」(${prev.code}) 課名相同但代碼不同，目前仍計入 ECTS，請確認是否為重複修習。`
+                                );
+                            } else if (!prev) {
+                                seenByName.set(normName, {
+                                    category: cat,
+                                    input: code,
+                                    code: course.code,
+                                    name: course.name.zh
+                                });
+                            }
+                        }
+
                         const twCredits = parseFloat(course.credit) || 0;
                         catTW += twCredits;
                         catCourses.push({
+                            id: course.id,
                             code: course.code,
                             name: course.name.zh,
                             tw_credits: twCredits,
@@ -137,6 +217,8 @@ export const internationalTools: ToolDefinition[] = [
             }
 
             results["Grand_Total_ECTS"] = Math.round(grandTotalECTS * 100) / 100;
+            results["warnings"] = warnings;
+            results["duplicated_courses_excluded"] = duplicatedExcluded;
             return results;
         }
     },
@@ -174,10 +256,11 @@ export const internationalTools: ToolDefinition[] = [
             md += `*Generated automatically by NTUT Course MCP Server*\n\n`;
             md += `## Grand Total ECTS: ${escapeCell(ects_plan_result.Grand_Total_ECTS || 0)}\n\n`;
 
+            const META_KEYS = new Set(["Grand_Total_ECTS", "warnings", "duplicated_courses_excluded"]);
             for (const cat of Object.keys(ects_plan_result)) {
-                if (cat === "Grand_Total_ECTS") continue;
+                if (META_KEYS.has(cat)) continue;
                 const data = ects_plan_result[cat];
-                if (!data || typeof data !== "object") continue;
+                if (!data || typeof data !== "object" || Array.isArray(data)) continue;
 
                 md += `### Category: ${escapeCell(cat)}\n`;
                 md += `- **Total ECTS**: ${escapeCell(data.total_ects)}\n`;
@@ -188,9 +271,19 @@ export const internationalTools: ToolDefinition[] = [
                 for (const c of Array.isArray(data.courses) ? data.courses : []) {
                     if (c.status === "NOT_FOUND") {
                         md += `| ${escapeCell(c.code)} | (Not Found) | 0 | 0 | - |\n`;
+                    } else if (c.status === "DUPLICATE_EXCLUDED") {
+                        md += `| ${escapeCell(c.code)} | ${escapeCell(c.name)} (Duplicate Excluded) | 0 | 0 | ${escapeCell(c.sem || "-")} |\n`;
                     } else {
                         md += `| ${escapeCell(c.code)} | ${escapeCell(c.name)} | ${escapeCell(c.tw_credits)} | ${escapeCell(c.ects)} | ${escapeCell(c.sem || "-")} |\n`;
                     }
+                }
+                md += `\n`;
+            }
+
+            if (Array.isArray(ects_plan_result.warnings) && ects_plan_result.warnings.length > 0) {
+                md += `## Warnings\n\n`;
+                for (const w of ects_plan_result.warnings) {
+                    md += `- ${escapeCell(w)}\n`;
                 }
                 md += `\n`;
             }

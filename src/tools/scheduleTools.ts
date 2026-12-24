@@ -5,13 +5,14 @@ import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { defaultApiClient } from "../services/apiClient.js";
 import { ValidationError } from "../types/errors.js";
-import { findMatchingCourses } from "../utils/courseHelpers.js";
+import { findMatchingCourses, normalizeTimeSlotsMap } from "../utils/courseHelpers.js";
 
 const PERIOD_TIMES: Record<string, { s: string; e: string }> = {
     "1": { s: "081000", e: "090000" },
     "2": { s: "091000", e: "100000" },
     "3": { s: "101000", e: "110000" },
     "4": { s: "111000", e: "120000" },
+    "N": { s: "121000", e: "130000" },
     "Z": { s: "121000", e: "130000" },
     "5": { s: "131000", e: "140000" },
     "6": { s: "141000", e: "150000" },
@@ -71,11 +72,12 @@ export const scheduleTools: ToolDefinition[] = [
             const ambiguousCodes: any[] = [];
             const timeMap: Record<string, Record<string, string>> = {};
 
-            // Register custom busy slots
+            // Register custom busy slots (normalized day keys and uppercase string periods)
             if (custom_busy_slots && typeof custom_busy_slots === "object") {
-                for (const day of Object.keys(custom_busy_slots)) {
+                const normBusy = normalizeTimeSlotsMap(custom_busy_slots);
+                for (const day of Object.keys(normBusy)) {
                     if (!timeMap[day]) timeMap[day] = {};
-                    for (const period of custom_busy_slots[day] || []) {
+                    for (const period of normBusy[day]) {
                         timeMap[day][period] = "自訂忙碌時段 (USER_BUSY_SLOT)";
                     }
                 }
@@ -121,9 +123,11 @@ export const scheduleTools: ToolDefinition[] = [
                 totalCredits += parseFloat(c.credit) || 0;
                 totalHours += parseFloat(c.hours) || 0;
 
-                for (const day of Object.keys(c.time || {})) {
+                for (const rawDay of Object.keys(c.time || {})) {
+                    const day = rawDay.trim().toLowerCase();
                     if (!timeMap[day]) timeMap[day] = {};
-                    for (const period of c.time[day] || []) {
+                    for (const rawPeriod of c.time[rawDay] || []) {
+                        const period = String(rawPeriod).trim().toUpperCase();
                         if (timeMap[day][period]) {
                             conflicts.push(
                                 `星期${day.toUpperCase()} 第 ${period} 節衝突：${timeMap[day][period]} 與 ${c.name.zh} (${c.code})`
@@ -210,12 +214,23 @@ export const scheduleTools: ToolDefinition[] = [
             }
 
             const icsWarnings: string[] = [];
+            const exportedKeys = new Set<string>();
             let eventsIcs = "";
 
             for (const code of course_codes) {
                 const matches = findMatchingCourses(courses, code);
-                if (matches.length === 0) continue;
+                if (matches.length === 0) {
+                    icsWarnings.push(`Course code '${code}' not found in ${year}/${sem}.`);
+                    continue;
+                }
                 const c = matches[0];
+                const dedupKey = c.id || c.code;
+                if (exportedKeys.has(dedupKey)) {
+                    icsWarnings.push(`Duplicate course '${code}' (id: ${dedupKey}) skipped to avoid duplicate calendar events.`);
+                    continue;
+                }
+                exportedKeys.add(dedupKey);
+
                 const isAmbiguous = matches.length > 1;
                 if (isAmbiguous) {
                     icsWarnings.push(
@@ -223,14 +238,19 @@ export const scheduleTools: ToolDefinition[] = [
                     );
                 }
 
-                for (const day of Object.keys(c.time || {})) {
-                    const periods = c.time[day];
+                for (const rawDay of Object.keys(c.time || {})) {
+                    const day = rawDay.trim().toLowerCase();
+                    const periods = c.time[rawDay];
                     if (!periods || periods.length === 0) continue;
                     const byDay = DAY_MAP[day] || "MO";
 
-                    for (const p of periods) {
+                    for (const rawP of periods) {
+                        const p = String(rawP).trim().toUpperCase();
                         const pt = PERIOD_TIMES[p];
-                        if (!pt) continue;
+                        if (!pt) {
+                            icsWarnings.push(`Unrecognized period '${p}' for course ${c.name.zh} (${c.code}) on ${day}.`);
+                            continue;
+                        }
                         const locations = (c.classroom || []).map((cr: any) => cr.name).join(", ");
                         const descLine = isAmbiguous
                             ? `DESCRIPTION:WARNING: Code '${code}' matched ${matches.length} sections\\; exported id ${c.id}. Pass 6-digit id to specify another section.\n`
@@ -296,7 +316,9 @@ export const scheduleTools: ToolDefinition[] = [
                     classes: (c.class || []).map((cls) => cls.name).join(", "),
                     teachers: (c.teacher || []).map((t) => t.name).join(", "),
                     time: c.time,
-                    classrooms: (c.classroom || []).map((cr: any) => `${cr.name} (${cr.room || "無特定教室編號"})`),
+                    classrooms: (c.classroom || []).map((cr: any) =>
+                        cr.room ? `${cr.name} (${cr.room})` : cr.name
+                    ),
                     ...(matches.length > 1
                         ? {
                               matched_sections_count: matches.length,

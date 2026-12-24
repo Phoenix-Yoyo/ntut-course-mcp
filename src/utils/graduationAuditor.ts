@@ -48,7 +48,7 @@ export class GraduationAuditor {
         }
 
         if (notFoundCodes.length > 0) {
-            auditNotes.push(`有 ${notFoundCodes.length} 門課程在歷史資料庫中查無詳細資料：${notFoundCodes.join(", ")}。已嘗試以代碼比對。`);
+            auditNotes.push(`有 ${notFoundCodes.length} 門課程在歷史資料庫中查無詳細資料：${notFoundCodes.join(", ")}，無法解析學分數，已列於 unused_courses。`);
         }
 
         // 2. Deduplicate: exclude retakes of identical course names/codes
@@ -145,6 +145,61 @@ export class GraduationAuditor {
             return false;
         };
 
+        const categoryById = new Map(categories.map((c) => [c.id, c]));
+        const resolveCategoryResult = (ref: string): { cat: GraduationCategoryRule & { id: string }; res: CategoryAuditResult } | undefined => {
+            const byId = categoryResults.get(ref);
+            if (byId) {
+                return { cat: categoryById.get(ref)!, res: byId };
+            }
+            const byName = categories.find((c) => c.name === ref);
+            if (byName) {
+                return { cat: byName, res: categoryResults.get(byName.id)! };
+            }
+            return undefined;
+        };
+
+        const addCourseToCategory = (
+            item: CourseWithCredit,
+            targetCat: GraduationCategoryRule & { id: string },
+            note?: string
+        ) => {
+            const res = categoryResults.get(targetCat.id)!;
+            if (targetCat.max_credits !== undefined && res.achieved_credits + item.credit > targetCat.max_credits) {
+                const allowable = Math.max(0, targetCat.max_credits - res.achieved_credits);
+                if (allowable > 0) {
+                    res.achieved_credits += allowable;
+                    res.applied_courses.push({
+                        code: item.course.code,
+                        name: item.course.name.zh,
+                        credit: allowable,
+                        applied_to_category: targetCat.name,
+                        is_overflow: false,
+                        note: `部分認列（達上限 ${targetCat.max_credits} 學分）`
+                    });
+                }
+                const excess = item.credit - allowable;
+                res.capped_credits = (res.capped_credits || 0) + excess;
+                cappedCourses.push({
+                    code: item.course.code,
+                    name: item.course.name.zh,
+                    credit: excess,
+                    category: targetCat.name,
+                    reason: `超過該類別採計上限 (${targetCat.max_credits} 學分)，超出之 ${excess} 學分不計入。`
+                });
+                return;
+            }
+
+            res.achieved_credits += item.credit;
+            res.applied_courses.push({
+                code: item.course.code,
+                name: item.course.name.zh,
+                credit: item.credit,
+                applied_to_category: targetCat.name,
+                is_overflow: false,
+                ...(note ? { note } : {})
+            });
+        };
+
         // 4. Multi-Stage Course Assignment
         // Stage 4.1: Strictly required courses (single-match or explicit codes)
         for (const item of validCourses) {
@@ -158,93 +213,73 @@ export class GraduationAuditor {
                     return u === itemCodeUpper || (Boolean(itemIdUpper) && u === itemIdUpper);
                 });
             if (inExplicitCodes) {
-                const targetCat = matchedCats[0];
-                const res = categoryResults.get(targetCat.id)!;
-                res.achieved_credits += item.credit;
-                res.applied_courses.push({
-                    code: item.course.code,
-                    name: item.course.name.zh,
-                    credit: item.credit,
-                    applied_to_category: targetCat.name,
-                    is_overflow: false,
-                    note: "指定核心必修認列"
-                });
+                addCourseToCategory(item, matchedCats[0], "指定核心必修認列");
                 usedCourseCodes.add(item.course.code);
             }
         }
 
-        // Stage 4.2: Deficit-First Assignment for multi-match courses
+        // Stage 4.2: Deficit-First Assignment for multi-match courses (routing around full capped categories)
         for (const item of validCourses) {
             if (usedCourseCodes.has(item.course.code)) continue;
 
             const matchedCats = categories.filter((cat) => matchesCategory(item, cat));
             if (matchedCats.length === 0) continue;
 
+            const catsWithHeadroom = matchedCats.filter((cat) => {
+                const res = categoryResults.get(cat.id)!;
+                return cat.max_credits === undefined || res.achieved_credits < cat.max_credits;
+            });
+            const candidates = catsWithHeadroom.length > 0 ? catsWithHeadroom : matchedCats;
+
             // Prioritize category with positive shortfall (needs credits)
-            const deficientCats = matchedCats.filter((cat) => {
+            const deficientCats = candidates.filter((cat) => {
                 const res = categoryResults.get(cat.id)!;
                 return res.achieved_credits < cat.min_credits;
             });
 
-            const chosenCat = deficientCats.length > 0 ? deficientCats[0] : matchedCats[0];
-            const res = categoryResults.get(chosenCat.id)!;
-
-            // Check category maximum credit cap
-            if (chosenCat.max_credits && res.achieved_credits + item.credit > chosenCat.max_credits) {
-                const allowable = Math.max(0, chosenCat.max_credits - res.achieved_credits);
-                if (allowable > 0) {
-                    res.achieved_credits += allowable;
-                    res.applied_courses.push({
-                        code: item.course.code,
-                        name: item.course.name.zh,
-                        credit: allowable,
-                        applied_to_category: chosenCat.name,
-                        is_overflow: false,
-                        note: `部分認列（達上限 ${chosenCat.max_credits} 學分）`
-                    });
-                }
-                const excess = item.credit - allowable;
-                cappedCourses.push({
-                    code: item.course.code,
-                    name: item.course.name.zh,
-                    credit: excess,
-                    category: chosenCat.name,
-                    reason: `超過該類別採計上限 (${chosenCat.max_credits} 學分)，超出之 ${excess} 學分不計入。`
-                });
-                usedCourseCodes.add(item.course.code);
-                continue;
-            }
-
-            res.achieved_credits += item.credit;
-            res.applied_courses.push({
-                code: item.course.code,
-                name: item.course.name.zh,
-                credit: item.credit,
-                applied_to_category: chosenCat.name,
-                is_overflow: false
-            });
+            const chosenCat = deficientCats.length > 0 ? deficientCats[0] : candidates[0];
+            addCourseToCategory(item, chosenCat);
             usedCourseCodes.add(item.course.code);
         }
 
         // Stage 4.3: Excess Credit Overflow Handling
-        // If a category exceeds min_credits, check if overflow_to or elective overflow is enabled
+        // If a category exceeds min_credits, check if overflow_to (by id or name) or elective overflow is enabled
         if (allowOverflow) {
             const freeElectiveCat = categories.find((c) => c.allow_any_course || c.name.includes("自由選修") || c.name.includes("全校選修"));
 
             for (const cat of categories) {
                 const res = categoryResults.get(cat.id)!;
                 if (res.achieved_credits > cat.min_credits) {
-                    const targetCatId = cat.overflow_to || (freeElectiveCat ? freeElectiveCat.id : undefined);
-                    if (targetCatId && targetCatId !== cat.id) {
-                        const targetRes = categoryResults.get(targetCatId);
-                        if (targetRes) {
-                            const excessCredits = res.achieved_credits - cat.min_credits;
-                            res.overflow_credits_out += excessCredits;
-                            res.achieved_credits = cat.min_credits; // Keep primary category at threshold
+                    const targetRef = cat.overflow_to || (freeElectiveCat ? freeElectiveCat.id : undefined);
+                    if (!targetRef) continue;
+                    const resolvedTarget = resolveCategoryResult(targetRef);
+                    if (resolvedTarget && resolvedTarget.cat.id !== cat.id) {
+                        const targetCat = resolvedTarget.cat;
+                        const targetRes = resolvedTarget.res;
+                        const excessCredits = res.achieved_credits - cat.min_credits;
+                        const transferable =
+                            targetCat.max_credits !== undefined
+                                ? Math.max(0, Math.min(excessCredits, targetCat.max_credits - targetRes.achieved_credits))
+                                : excessCredits;
+                        const dropped = excessCredits - transferable;
 
-                            targetRes.achieved_credits += excessCredits;
-                            targetRes.overflow_credits_in += excessCredits;
-                            auditNotes.push(`類別「${cat.name}」超修 ${excessCredits} 學分，已依折抵規定自動溢出認列至「${targetRes.name}」。`);
+                        res.overflow_credits_out += transferable;
+                        res.achieved_credits = cat.min_credits; // Keep primary category at threshold
+
+                        if (transferable > 0) {
+                            targetRes.achieved_credits += transferable;
+                            targetRes.overflow_credits_in += transferable;
+                            auditNotes.push(`類別「${cat.name}」超修 ${transferable} 學分，已依折抵規定自動溢出認列至「${targetRes.name}」。`);
+                        }
+                        if (dropped > 0) {
+                            targetRes.capped_credits = (targetRes.capped_credits || 0) + dropped;
+                            cappedCourses.push({
+                                code: `${cat.id}->${targetCat.id}`,
+                                name: `「${cat.name}」溢流學分`,
+                                credit: dropped,
+                                category: targetCat.name,
+                                reason: `目標類別「${targetCat.name}」已達採計上限 (${targetCat.max_credits} 學分)，超出之 ${dropped} 學分不計入。`
+                            });
                         }
                     }
                 }

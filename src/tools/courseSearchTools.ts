@@ -6,10 +6,15 @@ import { defaultCourseService } from "../services/courseService.js";
 import { ValidationError, CourseNotFoundError } from "../types/errors.js";
 import {
     findMatchingCourses,
+    getCourseLevelInfo,
     getCourseTypeLabel,
     isGraduateCourse,
-    matchesCourseType
+    matchesCourseType,
+    matchesDepartment,
+    matchesLanguage,
+    normalizeTimeSlotsMap
 } from "../utils/courseHelpers.js";
+import { attachResponseNotice } from "../utils/response.js";
 
 export const courseSearchTools: ToolDefinition[] = [
     {
@@ -26,19 +31,38 @@ export const courseSearchTools: ToolDefinition[] = [
                     type: "string",
                     description: "Course type filter: accepts Chinese labels ('必修', '選修', '共同必修', '專業必修', '共同選修', '專業選修') or NTUT raw symbols ('○', '●', '△', '▲', '☆', '★')."
                 },
-                target_departments: { type: "array", items: { type: "string" }, description: "Target department names (e.g. ['資訊工程系'])" },
+                target_departments: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "Target department names; accepts both full names (e.g. ['資訊工程系']) and NTUT short names (e.g. ['資工系'])."
+                },
                 target_classes: { type: "array", items: { type: "string" }, description: "Target class names (e.g. ['資工三'])" },
                 graduate_only: { type: "boolean", description: "Filter for graduate-level courses only" },
                 min_credit: { type: "number", description: "Minimum credits" },
                 max_credit: { type: "number", description: "Maximum credits" },
-                language: { type: "string", description: "Course language filter (e.g. '英語')" },
+                language: {
+                    type: "string",
+                    description: "Course language filter: accepts '英語'/'English'/'EMI', '中英雙語'/'bilingual', or '中文'/'Chinese'."
+                },
                 free_time_slots: {
                     type: "object",
-                    description: "Only include courses whose time slots fall within these available slots (e.g. {'mon':['1','2','3']})"
+                    description: "Only include courses whose time slots fall within these available slots (e.g. {'mon':['1','2','3']}). Case-insensitive day keys and numeric periods are accepted."
                 },
                 exclude_time_slots: {
                     type: "object",
-                    description: "Exclude courses that collide with these busy time slots (e.g. {'wed':['5','6']})"
+                    description: "Exclude courses that collide with these busy time slots (e.g. {'wed':['5','6']}). Case-insensitive day keys and numeric periods are accepted."
+                },
+                include_unscheduled: {
+                    type: "boolean",
+                    description: "When using free_time_slots, set true to also include courses without fixed weekly time slots (default: false)."
+                },
+                limit: {
+                    type: "number",
+                    description: "Maximum number of results to return (default: 100, max: 500)."
+                },
+                offset: {
+                    type: "number",
+                    description: "Pagination offset (default: 0)."
                 }
             },
             required: ["year", "sem"]
@@ -57,11 +81,26 @@ export const courseSearchTools: ToolDefinition[] = [
                 max_credit,
                 language,
                 free_time_slots,
-                exclude_time_slots
+                exclude_time_slots,
+                include_unscheduled = false,
+                limit,
+                offset
             } = args;
 
             if (!year || !sem) {
                 throw new ValidationError("year/sem", "學年 (year) 與學期 (sem) 為必填參數。");
+            }
+            if (min_credit !== undefined && (typeof min_credit !== "number" || !Number.isFinite(min_credit))) {
+                throw new ValidationError("min_credit", "min_credit 必須為有效數值。");
+            }
+            if (max_credit !== undefined && (typeof max_credit !== "number" || !Number.isFinite(max_credit))) {
+                throw new ValidationError("max_credit", "max_credit 必須為有效數值。");
+            }
+            if (limit !== undefined && (typeof limit !== "number" || !Number.isFinite(limit) || limit < 1)) {
+                throw new ValidationError("limit", "limit 必須為大於等於 1 的有效數值。");
+            }
+            if (offset !== undefined && (typeof offset !== "number" || !Number.isFinite(offset) || offset < 0)) {
+                throw new ValidationError("offset", "offset 必須為大於等於 0 的有效數值。");
             }
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
@@ -80,7 +119,7 @@ export const courseSearchTools: ToolDefinition[] = [
             }
 
             if (teacher) {
-                results = results.filter((c) => c.teacher.some((t) => t.name && t.name.includes(teacher)));
+                results = results.filter((c) => (c.teacher || []).some((t) => t.name && t.name.includes(teacher)));
             }
 
             if (courseType) {
@@ -91,16 +130,16 @@ export const courseSearchTools: ToolDefinition[] = [
                 const deps = await defaultCourseService.getDepartments(year, sem);
                 const validClassNames = new Set<string>();
                 for (const dep of deps) {
-                    if (target_departments.some((td: string) => dep.name.includes(td))) {
-                        for (const cls of dep.class) validClassNames.add(cls.name);
+                    if (target_departments.some((td: string) => matchesDepartment(dep, td))) {
+                        for (const cls of dep.class || []) validClassNames.add(cls.name);
                     }
                 }
-                results = results.filter((c) => c.class.some((cls) => validClassNames.has(cls.name)));
+                results = results.filter((c) => (c.class || []).some((cls) => validClassNames.has(cls.name)));
             }
 
             if (target_classes && target_classes.length > 0) {
                 results = results.filter((c) =>
-                    c.class.some((cls) => target_classes.some((tc: string) => cls.name.includes(tc)))
+                    (c.class || []).some((cls) => target_classes.some((tc: string) => cls.name.includes(tc)))
                 );
             }
 
@@ -117,26 +156,36 @@ export const courseSearchTools: ToolDefinition[] = [
             }
 
             if (language) {
-                results = results.filter((c) => c.language && c.language.includes(language));
+                results = results.filter((c) => matchesLanguage(c.language, language));
             }
 
             if (free_time_slots) {
+                const normFree = normalizeTimeSlotsMap(free_time_slots);
                 results = results.filter((c) => {
-                    for (const day of Object.keys(c.time)) {
-                        const periods = c.time[day];
-                        if (!periods || periods.length === 0) continue;
-                        if (!free_time_slots[day] || !periods.every((p: string) => free_time_slots[day].includes(p))) {
+                    let hasAnyPeriod = false;
+                    for (const day of Object.keys(c.time || {})) {
+                        const dayKey = day.trim().toLowerCase();
+                        const periods = (c.time[day] || []).map((p: string) => String(p).trim().toUpperCase());
+                        if (periods.length === 0) continue;
+                        hasAnyPeriod = true;
+                        const allowed = normFree[dayKey];
+                        if (!allowed || !periods.every((p: string) => allowed.includes(p))) {
                             return false;
                         }
+                    }
+                    if (!hasAnyPeriod && !include_unscheduled) {
+                        return false;
                     }
                     return true;
                 });
             }
 
             if (exclude_time_slots) {
+                const normExclude = normalizeTimeSlotsMap(exclude_time_slots);
                 results = results.filter((c) => {
-                    for (const day of Object.keys(exclude_time_slots)) {
-                        if ((c.time[day] || []).some((p: string) => exclude_time_slots[day].includes(p))) {
+                    const normCourseTime = normalizeTimeSlotsMap(c.time);
+                    for (const day of Object.keys(normExclude)) {
+                        if ((normCourseTime[day] || []).some((p: string) => normExclude[day].includes(p))) {
                             return false;
                         }
                     }
@@ -144,19 +193,35 @@ export const courseSearchTools: ToolDefinition[] = [
                 });
             }
 
-            return results.slice(0, 100).map((c) => ({
-                id: c.id,
-                code: c.code,
-                name: c.name,
-                credit: c.credit,
-                time: c.time,
-                courseType: c.courseType,
-                courseTypeLabel: getCourseTypeLabel(c.courseType),
-                classes: (c.class || []).map((cls) => cls.name),
-                teacher: c.teacher,
-                division: c._division,
-                ...(c._divisions && c._divisions.length > 0 ? { divisions: c._divisions } : {})
-            }));
+            const totalMatches = results.length;
+            const safeOffset = Math.max(0, Math.floor(offset ?? 0));
+            const safeLimit = Math.min(500, Math.max(1, Math.floor(limit ?? 100)));
+            const sliced = results.slice(safeOffset, safeOffset + safeLimit);
+
+            const mapped = sliced.map((c) => {
+                const level = getCourseLevelInfo(c);
+                return {
+                    id: c.id,
+                    code: c.code,
+                    name: c.name,
+                    credit: c.credit,
+                    time: c.time,
+                    courseType: c.courseType,
+                    courseTypeLabel: getCourseTypeLabel(c.courseType),
+                    classes: (c.class || []).map((cls) => cls.name),
+                    teacher: c.teacher || [],
+                    division: c._division,
+                    ...(c._divisions && c._divisions.length > 0 ? { divisions: c._divisions } : {}),
+                    ...(level.isCrossListedWithUndergrad ? { is_cross_listed_with_undergrad: true } : {})
+                };
+            });
+
+            if (totalMatches > safeOffset + mapped.length) {
+                const notice = `Notice: Showing ${mapped.length} of ${totalMatches} matching courses (offset=${safeOffset}, limit=${safeLimit}). Pass offset=${safeOffset + mapped.length} or narrow your filters to see remaining courses.`;
+                return attachResponseNotice(mapped, notice);
+            }
+
+            return mapped;
         }
     },
     {
@@ -278,7 +343,7 @@ export const courseSearchTools: ToolDefinition[] = [
             );
 
             if (teacher) {
-                matches = matches.filter((c) => c.teacher.some((t) => t.name.includes(teacher)));
+                matches = matches.filter((c) => (c.teacher || []).some((t) => t.name && t.name.includes(teacher)));
             }
 
             return matches.map((m) => ({
@@ -287,7 +352,7 @@ export const courseSearchTools: ToolDefinition[] = [
                 code: m.code,
                 name: m.name.zh,
                 classes: (m.class || []).map((cls) => cls.name).join(", "),
-                teachers: m.teacher.map((t) => t.name).join(", "),
+                teachers: (m.teacher || []).map((t) => t.name).join(", "),
                 people: m.people,
                 peopleWithdraw: m.peopleWithdraw
             }));
