@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Yoyo
 
-import * as fs from "fs";
+import { writeSafeMarkdownExport } from "../utils/exportPath.js";
 import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { ValidationError } from "../types/errors.js";
@@ -141,51 +141,66 @@ export const internationalTools: ToolDefinition[] = [
     },
     {
         name: "export_markdown_appendix",
-        description: "Export the evaluated ECTS plan to a markdown appendix document for study abroad applications.",
+        description:
+            "Export the evaluated ECTS plan to a new .md markdown appendix inside the designated export directory (./exports or NTUT_COURSE_EXPORT_DIR). Existing files are never overwritten.",
         inputSchema: {
             type: "object",
             properties: {
-                file_path: { type: "string", description: "Local destination file path (e.g. './ects_appendix.md')" },
+                file_path: {
+                    type: "string",
+                    description:
+                        "Destination .md filename or relative path strictly inside the designated export directory (./exports or NTUT_COURSE_EXPORT_DIR), e.g. 'ects_appendix.md'. Existing files will not be overwritten."
+                },
                 ects_plan_result: { type: "object", description: "Result object previously produced by evaluate_ects_plan" }
             },
             required: ["file_path", "ects_plan_result"]
         },
         handler: async (args: any) => {
             const { file_path, ects_plan_result } = args;
-            if (!file_path || !ects_plan_result) {
+            if (
+                typeof file_path !== "string" ||
+                !ects_plan_result ||
+                typeof ects_plan_result !== "object" ||
+                Array.isArray(ects_plan_result)
+            ) {
                 throw new ValidationError("file_path/ects_plan_result", "請提供匯出目標檔案路徑與 ECTS 計劃結果物件。");
             }
 
+            const escapeCell = (val: unknown): string =>
+                String(val ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+
             let md = `# ECTS Study Plan Appendix\n\n`;
             md += `*Generated automatically by NTUT Course MCP Server*\n\n`;
-            md += `## Grand Total ECTS: ${ects_plan_result.Grand_Total_ECTS || 0}\n\n`;
+            md += `## Grand Total ECTS: ${escapeCell(ects_plan_result.Grand_Total_ECTS || 0)}\n\n`;
 
             for (const cat of Object.keys(ects_plan_result)) {
                 if (cat === "Grand_Total_ECTS") continue;
                 const data = ects_plan_result[cat];
-                md += `### Category: ${cat}\n`;
-                md += `- **Total ECTS**: ${data.total_ects}\n`;
-                md += `- **Total NTUT Credits**: ${data.total_tw_credits}\n\n`;
+                if (!data || typeof data !== "object") continue;
+
+                md += `### Category: ${escapeCell(cat)}\n`;
+                md += `- **Total ECTS**: ${escapeCell(data.total_ects)}\n`;
+                md += `- **Total NTUT Credits**: ${escapeCell(data.total_tw_credits)}\n\n`;
                 md += `| Course Code | Name | TW Credits | ECTS | Semester |\n`;
                 md += `|---|---|---|---|---|\n`;
 
-                for (const c of data.courses || []) {
+                for (const c of Array.isArray(data.courses) ? data.courses : []) {
                     if (c.status === "NOT_FOUND") {
-                        md += `| ${c.code} | (Not Found) | 0 | 0 | - |\n`;
+                        md += `| ${escapeCell(c.code)} | (Not Found) | 0 | 0 | - |\n`;
                     } else {
-                        md += `| ${c.code} | ${c.name} | ${c.tw_credits} | ${c.ects} | ${c.sem || "-"} |\n`;
+                        md += `| ${escapeCell(c.code)} | ${escapeCell(c.name)} | ${escapeCell(c.tw_credits)} | ${escapeCell(c.ects)} | ${escapeCell(c.sem || "-")} |\n`;
                     }
                 }
                 md += `\n`;
             }
 
             md += `---\n\n${DATA_SOURCE_NOTICE}\n`;
-            fs.writeFileSync(file_path, md, "utf8");
+            const destination = writeSafeMarkdownExport(file_path, md);
 
             return {
                 status: "SUCCESS",
-                message: `成功將 ECTS 留學學分附錄報表匯出至 ${file_path}。`,
-                destination: file_path
+                message: `成功將 ECTS 留學學分附錄報表匯出至 ${destination}。`,
+                destination
             };
         }
     }

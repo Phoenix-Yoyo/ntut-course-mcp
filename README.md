@@ -43,7 +43,7 @@
 4. **`compare_courses`**：將多門候選課程的學分、教師、容量與退選人數並排，供 AI 決策。
 5. **`validate_schedule`**：排課驗證器。檢查衝堂，計算總學分數與上課時數。
 6. **`evaluate_ects_plan`**：出國留學學分稽核器。自動將台灣學分轉換為 ECTS（例如 1:1.5），並加總領域門檻。
-7. **`export_markdown_appendix`**：一鍵將 ECTS 稽核結果匯出成可再轉換為 PDF 的 Markdown 報表草稿。
+7. **`export_markdown_appendix`**：一鍵將 ECTS 稽核結果匯出成可再轉換為 PDF 的 Markdown 報表草稿（基於安全考量，僅允許寫入 `./exports/` 或 `NTUT_COURSE_EXPORT_DIR` 指定的匯出資料夾、限定 `.md` 副檔名，且不會覆蓋既有檔案）。
 8. **`export_schedule_ics`**：把驗證過的課表轉換為 Google Calendar / Outlook 可匯入的 `.ics` 檔。
 9. **`convert_grade_scale`**：GPA 與 ECTS 等第轉換器。
 10. **`check_course_restrictions`**：自動判定課程是否屬於「進修部」或「碩博層級」。
@@ -113,7 +113,7 @@ agy mcp add ntut-course node <專案根目錄>/dist/index.js
 把這個 MCP 裝好後，你可以直接對 AI 下達複雜的學業指令：
 
 > **留學學分審核情境：**
-> 「這是我準備申請海外碩士的 Appendix 要求。請用 `evaluate_ects_plan` 幫我查核我這四年修過的課（代碼：3103021, 3004138... 等），以 1:1.5 的比例轉換成 ECTS，看看我的數學和資工領域有沒有達標？完成後請用 `export_markdown_appendix` 輸出成報表存到桌面上。」
+> 「這是我準備申請海外碩士的 Appendix 要求。請用 `evaluate_ects_plan` 幫我查核我這四年修過的課（代碼：3103021, 3004138... 等），以 1:1.5 的比例轉換成 ECTS，看看我的數學和資工領域有沒有達標？完成後請用 `export_markdown_appendix` 輸出成報表存到匯出資料夾（例如 `ects_appendix.md`）。」
 
 > **教務法規查詢情境：**
 > 「我想了解北科大關於學生選課與學分抵免的相關規定。請用 `search_regulations` 搜尋『選課』與『抵免』法規，並用 `get_regulation_details` 查出最新修正日期與官方 PDF 下載網址。」

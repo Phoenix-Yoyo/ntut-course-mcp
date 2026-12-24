@@ -51,6 +51,7 @@ Desktop.ini
 *.swo
 
 # Local user-generated study plans, exports, and scratch files
+exports/
 *.ics
 *appendix*.md
 DEVELOPMENT.md

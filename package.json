@@ -19,7 +19,8 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "node examples/test.js && node examples/verify_enhancements.js",
+    "test:unit": "node --test tests/security-and-parsers.test.mjs",
+    "test": "npm run test:unit && node examples/test.js && node examples/verify_enhancements.js && node examples/verify_regulations.js",
     "license:check": "node scripts/check-licenses.mjs",
     "start": "node dist/index.js"
   },

@@ -27,6 +27,7 @@ export class ApiClient {
         this.updateIntervalTimer = setInterval(() => {
             this.backgroundUpdate().catch(() => {});
         }, 30 * 60 * 1000);
+        this.updateIntervalTimer.unref?.();
     }
 
     /**

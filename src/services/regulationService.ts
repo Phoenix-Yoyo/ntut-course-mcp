@@ -19,12 +19,12 @@ export class RegulationService {
      * Parse HTML table from NTUT Academic Affairs Regulations page
      */
     public parseRegulationsHtml(html: string): AcademicRegulation[] {
-        const rows = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/g) || [];
+        const rows = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
         let currentCategory = "";
         const list: AcademicRegulation[] = [];
 
         for (const row of rows) {
-            const tds = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1]);
+            const tds = [...row.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((m) => m[1]);
             if (tds.length < 5) continue;
 
             // Check if category header is present in row

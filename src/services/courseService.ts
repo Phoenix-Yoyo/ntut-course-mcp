@@ -7,7 +7,8 @@ import {
     SemesterNotFoundError,
     DepartmentNotFoundError,
     ProgramNotFoundError,
-    CourseNotFoundError
+    CourseNotFoundError,
+    UpstreamNetworkError
 } from "../types/errors.js";
 
 const COURSE_DATASETS = [
@@ -30,7 +31,7 @@ export class CourseService {
      */
     public async getSemesterCourses(year: string, sem: string): Promise<Course[]> {
         let anyDatasetFound = false;
-        const availableSems = await this.apiClient.getAvailableSemesters();
+        let lastNetworkError: UpstreamNetworkError | null = null;
 
         const datasets = await Promise.all(
             COURSE_DATASETS.map(async ({ file, division }) => {
@@ -47,12 +48,17 @@ export class CourseService {
                     }
                 } catch (err) {
                     if (err instanceof SemesterNotFoundError) throw err;
+                    if (err instanceof UpstreamNetworkError) lastNetworkError = err;
                 }
                 return [];
             })
         );
 
         if (!anyDatasetFound) {
+            if (lastNetworkError) {
+                throw lastNetworkError;
+            }
+            const availableSems = await this.apiClient.getAvailableSemesters();
             throw new SemesterNotFoundError(year, sem, availableSems);
         }
 
@@ -87,19 +93,42 @@ export class CourseService {
             return [];
         }
 
-        const allCourses: Course[] = [];
         const sortedYears = Object.keys(mainIndex).sort((a, b) => parseInt(b, 10) - parseInt(a, 10));
+        const targets: Array<{ year: string; sem: string }> = [];
 
         for (const year of sortedYears) {
             const sems = Array.isArray(mainIndex[year]) ? mainIndex[year] : [];
             for (const sem of sems) {
+                targets.push({ year, sem: String(sem) });
+            }
+        }
+
+        const results: Course[][] = new Array(targets.length);
+        let nextIndex = 0;
+        let lastNetworkError: UpstreamNetworkError | null = null;
+        const concurrency = Math.min(8, Math.max(1, targets.length));
+
+        const worker = async () => {
+            while (nextIndex < targets.length) {
+                const idx = nextIndex++;
+                const { year, sem } = targets[idx];
                 try {
-                    const courses = await this.getSemesterCourses(year, String(sem));
-                    allCourses.push(...courses);
-                } catch {
+                    results[idx] = await this.getSemesterCourses(year, sem);
+                } catch (err) {
+                    results[idx] = [];
+                    if (err instanceof UpstreamNetworkError) {
+                        lastNetworkError = err;
+                    }
                     // Ignore missing division or semester in historical scan
                 }
             }
+        };
+
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        const allCourses = results.flat();
+
+        if (allCourses.length === 0 && lastNetworkError) {
+            throw lastNetworkError;
         }
 
         this.allCoursesCache = {
