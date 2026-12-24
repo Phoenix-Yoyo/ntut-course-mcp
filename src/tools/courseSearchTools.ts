@@ -12,7 +12,9 @@ import {
     matchesCourseType,
     matchesDepartment,
     matchesLanguage,
-    normalizeTimeSlotsMap
+    normalizeTimeSlotsMap,
+    normalizeYearSem,
+    toCleanString
 } from "../utils/courseHelpers.js";
 import { attachResponseNotice } from "../utils/response.js";
 
@@ -69,17 +71,17 @@ export const courseSearchTools: ToolDefinition[] = [
         },
         handler: async (args: any) => {
             const {
-                year,
-                sem,
-                keyword,
-                teacher,
-                courseType,
+                year: rawYear,
+                sem: rawSem,
+                keyword: rawKeyword,
+                teacher: rawTeacher,
+                courseType: rawCourseType,
                 target_departments,
                 target_classes,
                 graduate_only,
                 min_credit,
                 max_credit,
-                language,
+                language: rawLanguage,
                 free_time_slots,
                 exclude_time_slots,
                 include_unscheduled = false,
@@ -87,9 +89,13 @@ export const courseSearchTools: ToolDefinition[] = [
                 offset
             } = args;
 
-            if (!year || !sem) {
-                throw new ValidationError("year/sem", "學年 (year) 與學期 (sem) 為必填參數。");
-            }
+            const { year, sem } = normalizeYearSem(rawYear, rawSem);
+            const keyword = toCleanString(rawKeyword);
+            const teacher = toCleanString(rawTeacher);
+            const courseType = toCleanString(rawCourseType);
+            const language = toCleanString(rawLanguage);
+            const cleanDepts = Array.isArray(target_departments) ? target_departments.map(toCleanString).filter(Boolean) : [];
+            const cleanClasses = Array.isArray(target_classes) ? target_classes.map(toCleanString).filter(Boolean) : [];
             if (min_credit !== undefined && (typeof min_credit !== "number" || !Number.isFinite(min_credit))) {
                 throw new ValidationError("min_credit", "min_credit 必須為有效數值。");
             }
@@ -126,20 +132,20 @@ export const courseSearchTools: ToolDefinition[] = [
                 results = results.filter((c) => matchesCourseType(c.courseType, courseType));
             }
 
-            if (target_departments && target_departments.length > 0) {
+            if (cleanDepts.length > 0) {
                 const deps = await defaultCourseService.getDepartments(year, sem);
                 const validClassNames = new Set<string>();
                 for (const dep of deps) {
-                    if (target_departments.some((td: string) => matchesDepartment(dep, td))) {
+                    if (cleanDepts.some((td: string) => matchesDepartment(dep, td))) {
                         for (const cls of dep.class || []) validClassNames.add(cls.name);
                     }
                 }
                 results = results.filter((c) => (c.class || []).some((cls) => validClassNames.has(cls.name)));
             }
 
-            if (target_classes && target_classes.length > 0) {
+            if (cleanClasses.length > 0) {
                 results = results.filter((c) =>
-                    (c.class || []).some((cls) => target_classes.some((tc: string) => cls.name.includes(tc)))
+                    (c.class || []).some((cls) => cleanClasses.some((tc: string) => cls.name.includes(tc)))
                 );
             }
 
@@ -240,9 +246,11 @@ export const courseSearchTools: ToolDefinition[] = [
             required: ["year", "sem", "course_code"]
         },
         handler: async (args: any) => {
-            const { year, sem, course_code } = args;
-            if (!year || !sem || !course_code) {
-                throw new ValidationError("year/sem/course_code", "學年、學期與課號為必填參數。");
+            const { year: rawYear, sem: rawSem, course_code: rawCode } = args;
+            const { year, sem } = normalizeYearSem(rawYear, rawSem);
+            const course_code = toCleanString(rawCode);
+            if (!course_code) {
+                throw new ValidationError("course_code", "課號為必填參數。");
             }
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
             const matches = findMatchingCourses(courses, course_code);
@@ -278,13 +286,15 @@ export const courseSearchTools: ToolDefinition[] = [
             required: ["year", "sem", "course_codes"]
         },
         handler: async (args: any) => {
-            const { year, sem, course_codes } = args;
-            if (!year || !sem || !Array.isArray(course_codes) || course_codes.length === 0) {
+            const { year: rawYear, sem: rawSem, course_codes } = args;
+            const { year, sem } = normalizeYearSem(rawYear, rawSem);
+            const cleanCodes = Array.isArray(course_codes) ? course_codes.map(toCleanString).filter(Boolean) : [];
+            if (cleanCodes.length === 0) {
                 throw new ValidationError("course_codes", "請提供欲比較的課號清單陣列。");
             }
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
-            return course_codes.flatMap<any>((code: string) => {
+            return cleanCodes.flatMap<any>((code: string) => {
                 const matches = findMatchingCourses(courses, code);
                 if (matches.length === 0) {
                     return [{
@@ -296,13 +306,13 @@ export const courseSearchTools: ToolDefinition[] = [
                 return matches.map((c) => ({
                     id: c.id,
                     code: c.code,
-                    name: c.name.zh,
+                    name: c.name?.zh,
                     classes: (c.class || []).map((cls) => cls.name).join(", "),
                     credit: c.credit,
                     hours: c.hours,
                     courseType: c.courseType,
                     courseTypeLabel: getCourseTypeLabel(c.courseType),
-                    teachers: c.teacher.map((t) => t.name).join(", "),
+                    teachers: (c.teacher || []).map((t) => t.name).join(", "),
                     time: c.time,
                     people: `${c.people} (Withdraw: ${c.peopleWithdraw})`,
                     ...(matches.length > 1
@@ -322,14 +332,24 @@ export const courseSearchTools: ToolDefinition[] = [
             type: "object",
             properties: {
                 course_name: { type: "string", description: "Course name keyword or course code" },
-                teacher: { type: "string", description: "Optional teacher name filter" }
+                teacher: { type: "string", description: "Optional teacher name filter" },
+                limit: { type: "number", description: "Maximum number of results to return (default: 200, max: 1000)." },
+                offset: { type: "number", description: "Pagination offset (default: 0)." }
             },
             required: ["course_name"]
         },
         handler: async (args: any) => {
-            const { course_name, teacher } = args;
+            const { course_name: rawCourseName, teacher: rawTeacher, limit, offset } = args;
+            const course_name = toCleanString(rawCourseName);
+            const teacher = toCleanString(rawTeacher);
             if (!course_name) {
                 throw new ValidationError("course_name", "請提供欲查詢的課程名稱關鍵字或代碼。");
+            }
+            if (limit !== undefined && (typeof limit !== "number" || !Number.isFinite(limit) || limit < 1)) {
+                throw new ValidationError("limit", "limit 必須為大於等於 1 的有效數值。");
+            }
+            if (offset !== undefined && (typeof offset !== "number" || !Number.isFinite(offset) || offset < 0)) {
+                throw new ValidationError("offset", "offset 必須為大於等於 0 的有效數值。");
             }
 
             const allCourses = await defaultCourseService.getAllCourses();
@@ -346,16 +366,30 @@ export const courseSearchTools: ToolDefinition[] = [
                 matches = matches.filter((c) => (c.teacher || []).some((t) => t.name && t.name.includes(teacher)));
             }
 
-            return matches.map((m) => ({
+            const totalMatches = matches.length;
+            const safeOffset = Math.max(0, Math.floor(offset ?? 0));
+            const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit ?? 200)));
+            const sliced = matches.slice(safeOffset, safeOffset + safeLimit);
+
+            const mapped = sliced.map((m) => ({
                 sem: m._yearSem,
                 id: m.id,
                 code: m.code,
-                name: m.name.zh,
+                name: m.name?.zh,
                 classes: (m.class || []).map((cls) => cls.name).join(", "),
                 teachers: (m.teacher || []).map((t) => t.name).join(", "),
                 people: m.people,
                 peopleWithdraw: m.peopleWithdraw
             }));
+
+            if (totalMatches > safeOffset + mapped.length) {
+                return attachResponseNotice(
+                    mapped,
+                    `Notice: Showing ${mapped.length} of ${totalMatches} historical records (offset=${safeOffset}, limit=${safeLimit}). Pass offset=${safeOffset + mapped.length} or narrow filters to see more.`
+                );
+            }
+
+            return mapped;
         }
     }
 ];

@@ -19,6 +19,8 @@ export class PrerequisiteParser {
     // False positive phrases that should NEVER trigger prerequisite warnings
     private static readonly FALSE_POSITIVE_PATTERNS = [
         /無(?:特別|特殊)?(?:先修|擋修|限制)/i,
+        /(?:先修(?:科目|課程|條件)?|Prerequisites?)\s*[:：]\s*(?:無|沒有|不限|none|n\/a)(?:[\s,，。;；]|$)/i,
+        /(?:課程修畢|修畢本課程|修畢後|修完本課程|本課程修畢)/,
         /不(?:限|限制)(?:系所|科系|年級|對象|身分)/i,
         /不擋修/i,
         /不需先修/i,
@@ -123,21 +125,24 @@ export class PrerequisiteParser {
                     rule.satisfaction_reason = "尚未提供學生系所資料，無法自動驗證系所限制。";
                     hasMediumRisk = true;
                 } else {
-                    const target = rule.target_restriction || "";
-                    const isSelfDeptRule = target.includes("本系") || rule.raw_clause.includes("本系") || rule.raw_clause.includes("外系");
+                    const target = (rule.target_restriction || "").trim();
+                    const isSelfDeptRule =
+                        target.includes("本系") ||
+                        rule.raw_clause.includes("本系") ||
+                        rule.raw_clause.includes("外系");
                     const isStudentDept = isSelfDeptRule
                         ? (course.class || []).some((cls) => departmentsReferToSame(studentProfile.department!, cls.name))
                         : departmentsReferToSame(studentProfile.department, target);
 
-                    const isExclusion =
-                        rule.raw_clause.includes("非") ||
-                        rule.raw_clause.includes("外系生請勿") ||
-                        rule.raw_clause.includes("外系不得") ||
-                        rule.raw_clause.includes("請勿選修") ||
-                        rule.raw_clause.includes("不得選修") ||
-                        rule.raw_clause.includes("不開放");
+                    const isAllowOnlyTarget =
+                        rule.raw_clause.includes("非本系") ||
+                        rule.raw_clause.includes("外系") ||
+                        /(?:(?<![界上下極期權年人數])限|僅限|只限|只開放|僅開放)/.test(rule.raw_clause) ||
+                        /非[^，,。\n;；、]{1,16}(?:請勿|不得)/.test(rule.raw_clause);
+                    const isExcludeTarget =
+                        !isAllowOnlyTarget && /(?:不開放|請勿|不得|禁止)/.test(rule.raw_clause);
 
-                    if (isExclusion && !rule.raw_clause.includes("非本系") && !rule.raw_clause.includes("外系")) {
+                    if (isExcludeTarget) {
                         if (isStudentDept) {
                             rule.is_satisfied = false;
                             rule.satisfaction_reason = `身分不符：該課程排除 ${target || "指定系所"} 學生。`;
@@ -157,6 +162,27 @@ export class PrerequisiteParser {
                         } else {
                             rule.is_satisfied = true;
                         }
+                    }
+                }
+            }
+
+            // Audit division restrictions (日間部 / 進修部 / 在職專班)
+            if (rule.type === "DIVISION_RESTRICTION") {
+                if (!studentProfile?.division) {
+                    rule.is_satisfied = undefined;
+                    rule.satisfaction_reason = "尚未提供學生部別資料，無法自動驗證部別限制。";
+                    hasMediumRisk = true;
+                } else {
+                    const target = rule.target_restriction || "";
+                    const isMatch =
+                        studentProfile.division.includes(target) || target.includes(studentProfile.division);
+                    const isProhibition = /(?:不得|請勿|禁止|不開放)/.test(rule.raw_clause);
+                    const passed = isProhibition ? !isMatch : isMatch;
+                    rule.is_satisfied = passed;
+                    if (!passed) {
+                        rule.satisfaction_reason = `部別不符：${rule.raw_clause}（學生部別：${studentProfile.division}）`;
+                        unmetRequirements.push(rule.satisfaction_reason);
+                        hasHighRisk = true;
                     }
                 }
             }
@@ -223,14 +249,6 @@ export class PrerequisiteParser {
             return [];
         }
 
-        // Check if entire text declares no restrictions
-        for (const fp of this.FALSE_POSITIVE_PATTERNS) {
-            if (fp.test(text) && !/(?:但|惟|唯|除了)/.test(text)) {
-                // If it's a clear exemption with no sub-clauses, return empty
-                if (text.length < 30) return [];
-            }
-        }
-
         // Split text into meaningful clauses
         const rawClauses = text
             .split(/[\r\n；;。]+/)
@@ -269,14 +287,50 @@ export class PrerequisiteParser {
 
             // 2. HARD PREREQUISITE (先修 / 擋修)
             const hardPrereqMatch =
-                clause.match(/(?:先修科目|先修課程|先修條件|需先修|須先修|應先修|先修|修過|修畢)[:：\s]*([^\n;。]+)/) ||
+                clause.match(/(?:先修科目|先修課程|先修條件|需先修|須先修|應先修|先修|需修過|須修過|應修過|需修畢|須修畢|應修畢)[:：\s]*([^\n;。]+)/) ||
                 clause.match(/(?:未修過|未修習|未通過)([^，,。\n;；]+)(?:者不得選修|擋修|不予選修|不得選修)/) ||
-                clause.match(/Prerequisite[s]?[:：\s]*([^\n;。]+)/i);
+                clause.match(/Prerequisites?\s*[:：]\s*([^\n;。]+)/i);
 
             if (hardPrereqMatch) {
-                const targetText = hardPrereqMatch[1] || hardPrereqMatch[0];
-                const candidates = this.extractCourseNames(targetText);
-                const isOr = targetText.includes("或") || targetText.includes("or") || targetText.includes("擇一");
+                const rawTarget = (hardPrereqMatch[1] || hardPrereqMatch[0]).trim();
+                const consentRegex =
+                    /(?:或|\/|\bor\b)?\s*(?:經)?(?:負責教授|授課教師|任課教師|指導教授|老師|教師)同意|(?:\bor\s+)?consent\s+of\s+(?:the\s+)?instructor/i;
+                const hasInstructorConsent = consentRegex.test(rawTarget);
+
+                // Truncate glued syllabus text starting at instructor consent or equivalence phrases
+                let coursePart = rawTarget;
+                const consentBoundary = rawTarget.search(consentRegex);
+                if (consentBoundary >= 0) {
+                    coursePart = rawTarget.slice(0, consentBoundary);
+                }
+                const equivBoundary = coursePart.search(/(?:或|\/)\s*(?:相當之課程|同等程度|equivalent)/i);
+                if (equivBoundary >= 0) {
+                    coursePart = coursePart.slice(0, equivBoundary);
+                }
+                coursePart = coursePart.replace(/(?:或|\/|\bor\b|\band\b|與|及|,|，)\s*$/i, "").trim();
+
+                const candidates = this.extractCourseNames(coursePart).filter(
+                    (c) => !/^(?:無|沒有|不限|none|n\/a|負責教授同意|授課教師同意|同意)$/i.test(c.trim())
+                );
+
+                if (candidates.length === 0 && hasInstructorConsent) {
+                    rules.push({
+                        type: "ENROLLMENT_RESTRICTION",
+                        raw_clause: clause,
+                        description: "選課條件：需經負責教授／授課教師同意"
+                    });
+                    continue;
+                }
+
+                // Ignore empty/no-prereq clauses such as "先修課程：無"
+                if (candidates.length === 0 && /^(?:無|沒有|不限|none|n\/a)?$/i.test(coursePart)) {
+                    continue;
+                }
+
+                const isOr =
+                    coursePart.includes("或") ||
+                    /\bor\b/i.test(coursePart) ||
+                    coursePart.includes("擇一");
                 const minScoreMatch = clause.match(/(\d+)分以上|及格/);
 
                 rules.push({
@@ -286,8 +340,8 @@ export class PrerequisiteParser {
                     logic_operator: isOr ? "OR" : "AND",
                     minimum_score: minScoreMatch ? minScoreMatch[0] : undefined,
                     description: `強制先修規定：需修過 ${candidates.join(isOr ? " 或 " : " 且 ")}${
-                        minScoreMatch ? `（標準: ${minScoreMatch[0]}）` : ""
-                    }`
+                        hasInstructorConsent ? "（或經負責教授同意）" : ""
+                    }${minScoreMatch ? `（標準: ${minScoreMatch[0]}）` : ""}`
                 });
                 continue;
             }
@@ -309,23 +363,26 @@ export class PrerequisiteParser {
 
             // 4. DEPARTMENT RESTRICTION (系所限制)
             const deptMatch =
-                clause.match(/(?:限|僅限|只開放)([^，,。\n;；]*(?:系|所|學院|學程|專班))(?:學生)?(?:選修|修習)?/) ||
-                clause.match(/(?:非|不開放)([^，,。\n;；]*(?:系|所))(?:學生)?(?:請勿|不得)選修/) ||
-                clause.match(/(限本系|限本系生|非本系請勿選修|外系生請勿選修|外系不得選修)/);
+                clause.match(/(?:(?<![界上下極期權年人數])限|僅限|只限|只開放|僅開放)([^，,。\n;；、()（）]{0,16}?(?:(?:系|所)(?!統|列|數|以|有|得|在|需|謂)|學院|學程|專班))(?:學生|同學)?(?:選修|修讀|修習)?/) ||
+                clause.match(/非([^，,。\n;；、()（）]{0,16}?(?:系|所)(?!統|列|數|以|有|得|在|需|謂))(?:學生|同學)?(?:請勿|不得)(?:選修|修讀|修習)/) ||
+                clause.match(/不開放([^，,。\n;；、()（）]{0,16}?(?:系|所)(?!統|列|數|以|有|得|在|需|謂))(?:學生|同學)?(?:請勿|不得)?(?:選修|修讀|修習)/) ||
+                clause.match(/([^，,。\n;；、()（）]{1,12}?(?:系|所)(?!統|列|數|以|有|得|在|需|謂))(?:學生|同學)?(?:請勿|不得)(?:選修|修讀|修習)/) ||
+                clause.match(/(限本系|限本系生|非本系請勿選修|非本系不得選修|外系生請勿選修|外系不得選修)/);
 
             if (deptMatch) {
+                const rawTarget = (deptMatch[1] || "").trim().replace(/^主修/, "");
                 rules.push({
                     type: "DEPARTMENT_RESTRICTION",
                     raw_clause: clause,
-                    target_restriction: deptMatch[1],
+                    target_restriction: rawTarget,
                     description: `系所選課限制：${deptMatch[0]}`
                 });
                 matchedStructuredRule = true;
             }
 
-            // 5. GRADE RESTRICTION (年級限制) - require explicit restriction or prohibition keyword
+            // 5. GRADE RESTRICTION (年級限制) - require explicit restriction or prohibition keyword, never cross 人 or /
             const gradeMatch =
-                clause.match(/(?:限|僅限|只限|只開放|僅開放)[^，,。\n;；]{0,6}?(大[一二三四]以上|大[一二三四]|碩[一二三]以上|碩[一二三]|博[一二三]|大學部|研究所|碩士班|博士班)(?:學生|同學)?(?:選修|修讀|修習)?/) ||
+                clause.match(/(?:(?<![界上下極期權年人數])限|僅限|只限|只開放|僅開放)[^，,。\n;；/人]{0,6}?(大[一二三四]以上|大[一二三四]|碩[一二三]以上|碩[一二三]|博[一二三]|大學部|研究所|碩士班|博士班)(?:學生|同學)?(?:選修|修讀|修習)?/) ||
                 clause.match(/(大學部|研究所|碩士班|博士班|大[一二三四])(?:學生|同學)?(?:不得|請勿|禁止|不開放)(?:選修|修讀|修習)/);
 
             if (gradeMatch) {
@@ -334,6 +391,21 @@ export class PrerequisiteParser {
                     raw_clause: clause,
                     target_restriction: gradeMatch[1] || gradeMatch[0],
                     description: `年級/學制選課限制：${gradeMatch[0]}`
+                });
+                matchedStructuredRule = true;
+            }
+
+            // 5b. DIVISION RESTRICTION (部別限制)
+            const divMatch =
+                clause.match(/(?:(?<![界上下極期權年人數])限|僅限|只限|只開放|僅開放)(日間部|進修部|在職專班)(?:學生|同學)?(?:選修|修讀|修習)?/) ||
+                clause.match(/(日間部|進修部)(?:學生|同學)?(?:不得|請勿|禁止|不開放)(?:選修|修讀|修習)/);
+
+            if (divMatch) {
+                rules.push({
+                    type: "DIVISION_RESTRICTION",
+                    raw_clause: clause,
+                    target_restriction: divMatch[1],
+                    description: `部別選課限制：${divMatch[0]}`
                 });
                 matchedStructuredRule = true;
             }

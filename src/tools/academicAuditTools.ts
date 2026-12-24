@@ -10,7 +10,9 @@ import {
     findMatchingCourses,
     findMatchingCoursesInLatestSemester,
     getCourseLevelInfo,
-    isExtensionCourse
+    isExtensionCourse,
+    normalizeYearSem,
+    toCleanString
 } from "../utils/courseHelpers.js";
 
 export const academicAuditTools: ToolDefinition[] = [
@@ -72,9 +74,27 @@ export const academicAuditTools: ToolDefinition[] = [
             if (!rules || !Array.isArray(rules.categories) || !Array.isArray(taken_courses)) {
                 throw new ValidationError("rules/taken_courses", "請提供完整的 rules 規格物件與 taken_courses 陣列。");
             }
+            if (typeof rules.total_credits !== "number" || !Number.isFinite(rules.total_credits) || rules.total_credits < 0) {
+                throw new ValidationError("rules.total_credits", "total_credits 必須為大於等於 0 的有效數值。");
+            }
+            for (const cat of rules.categories) {
+                if (!cat || typeof cat !== "object" || !toCleanString(cat.name)) {
+                    throw new ValidationError("rules.categories", "每個類別皆必須提供有效的 name。");
+                }
+                if (typeof cat.min_credits !== "number" || !Number.isFinite(cat.min_credits) || cat.min_credits < 0) {
+                    throw new ValidationError("rules.categories.min_credits", `類別「${cat.name}」的 min_credits 必須為大於等於 0 的有效數值。`);
+                }
+                if (
+                    cat.max_credits !== undefined &&
+                    (typeof cat.max_credits !== "number" || !Number.isFinite(cat.max_credits) || cat.max_credits < 0)
+                ) {
+                    throw new ValidationError("rules.categories.max_credits", `類別「${cat.name}」的 max_credits 必須為大於等於 0 的有效數值。`);
+                }
+            }
 
+            const cleanTaken = taken_courses.map(toCleanString).filter(Boolean);
             const allCourses = await defaultCourseService.getAllCourses();
-            return GraduationAuditor.audit(rules, taken_courses, allCourses);
+            return GraduationAuditor.audit(rules, cleanTaken, allCourses);
         }
     },
     {
@@ -108,15 +128,19 @@ export const academicAuditTools: ToolDefinition[] = [
             required: ["year", "sem", "course_codes"]
         },
         handler: async (args: any) => {
-            const { year, sem, course_codes, taken_courses, student_profile } = args;
-            if (!year || !sem || !Array.isArray(course_codes)) {
-                throw new ValidationError("year/sem/course_codes", "請提供學年、學期與課號清單。");
+            const { year: rawYear, sem: rawSem, course_codes, taken_courses, student_profile } = args;
+            const { year, sem } = normalizeYearSem(rawYear, rawSem);
+            if (!Array.isArray(course_codes)) {
+                throw new ValidationError("course_codes", "請提供課號清單陣列。");
             }
+            const cleanCourseCodes = course_codes.map(toCleanString).filter(Boolean);
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
 
             // Resolve any course codes/IDs inside taken_courses to their zh/en names
-            const rawTaken: string[] = Array.isArray(taken_courses) ? taken_courses : [];
+            const rawTaken: string[] = Array.isArray(taken_courses)
+                ? taken_courses.map(toCleanString).filter(Boolean)
+                : [];
             const effectiveTaken: string[] = [];
             const unresolvedCodes: string[] = [];
 
@@ -153,7 +177,7 @@ export const academicAuditTools: ToolDefinition[] = [
             const warnings: string[] = [];
             let totalWarnings = 0;
 
-            for (const code of course_codes) {
+            for (const code of cleanCourseCodes) {
                 const matches = findMatchingCourses(courses, code);
                 if (matches.length === 0) {
                     audits.push({
@@ -215,18 +239,25 @@ export const academicAuditTools: ToolDefinition[] = [
             required: ["course_codes"]
         },
         handler: async (args: any) => {
-            const { course_codes, year, sem } = args;
-            if (!Array.isArray(course_codes) || course_codes.length === 0) {
+            const { course_codes, year: rawYear, sem: rawSem } = args;
+            const cleanCodes = Array.isArray(course_codes) ? course_codes.map(toCleanString).filter(Boolean) : [];
+            if (cleanCodes.length === 0) {
                 throw new ValidationError("course_codes", "請提供欲檢查的課號陣列。");
             }
 
-            const useSemester = Boolean(year && sem);
+            const hasYear = rawYear !== undefined && rawYear !== null && toCleanString(rawYear) !== "";
+            const hasSem = rawSem !== undefined && rawSem !== null && toCleanString(rawSem) !== "";
+            if (hasYear !== hasSem) {
+                throw new ValidationError("year/sem", "若欲限定單一學期，請同時提供 year 與 sem。");
+            }
+            const useSemester = hasYear && hasSem;
+            const { year, sem } = useSemester ? normalizeYearSem(rawYear, rawSem) : { year: "", sem: "" };
             const sourceCourses = useSemester
                 ? await defaultCourseService.getSemesterCourses(year, sem)
                 : await defaultCourseService.getAllCourses();
             const results = [];
 
-            for (const code of course_codes) {
+            for (const code of cleanCodes) {
                 const matches = useSemester
                     ? findMatchingCourses(sourceCourses, code)
                     : findMatchingCoursesInLatestSemester(sourceCourses, code);

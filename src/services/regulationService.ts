@@ -179,6 +179,10 @@ export class RegulationService {
         limit?: number;
     } = {}): Promise<AcademicRegulation[]> {
         const { keyword, category, unit, limit = 50 } = options;
+        const safeLimit =
+            typeof limit === "number" && Number.isFinite(limit) && limit >= 1
+                ? Math.min(500, Math.floor(limit))
+                : 50;
         let list = await this.getRegulations();
 
         // 1. Filter by category (code e.g. "A" or name substring e.g. "選課")
@@ -236,10 +240,10 @@ export class RegulationService {
             }
 
             scored.sort((a, b) => b.score - a.score);
-            return scored.slice(0, limit).map((s) => s.reg);
+            return scored.slice(0, safeLimit).map((s) => s.reg);
         }
 
-        return list.slice(0, limit);
+        return list.slice(0, safeLimit);
     }
 
     /**

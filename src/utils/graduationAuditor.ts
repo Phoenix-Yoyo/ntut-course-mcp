@@ -9,7 +9,7 @@ import {
     AppliedCourseRecord,
     GraduationCategoryRule
 } from "../types/index.js";
-import { findMatchingCourses, matchesCourseType } from "./courseHelpers.js";
+import { departmentsReferToSame, findMatchingCourses, matchesCourseType, toCleanString } from "./courseHelpers.js";
 
 interface CourseWithCredit {
     course: Course;
@@ -33,7 +33,9 @@ export class GraduationAuditor {
         const resolvedCourses: CourseWithCredit[] = [];
         const notFoundCodes: string[] = [];
 
-        for (const code of takenCourseCodes) {
+        for (const rawCode of takenCourseCodes) {
+            const code = toCleanString(rawCode);
+            if (!code) continue;
             const match = findMatchingCourses(allCoursesCatalog, code)[0];
             if (match) {
                 const credit = parseFloat(match.credit) || 0;
@@ -69,7 +71,8 @@ export class GraduationAuditor {
                 continue;
             }
 
-            if (seenCodes.has(item.course.code)) {
+            const codeKey = (item.course.code || "").toUpperCase();
+            if (seenCodes.has(codeKey)) {
                 duplicatedExcluded.push({
                     code: item.course.code,
                     name: item.course.name.zh,
@@ -89,7 +92,7 @@ export class GraduationAuditor {
                 continue;
             }
 
-            seenCodes.add(item.course.code);
+            seenCodes.add(codeKey);
             seenNames.add(item.normName);
             validCourses.push(item);
         }
@@ -139,7 +142,7 @@ export class GraduationAuditor {
             if (cat.course_types && cat.course_types.some((t) => matchesCourseType(item.course.courseType, t))) return true;
             if (cat.departments && cat.departments.length > 0) {
                 const courseClasses = item.course.class || [];
-                if (courseClasses.some((c) => cat.departments!.some((d) => c.name.includes(d)))) return true;
+                if (courseClasses.some((c) => cat.departments!.some((d) => departmentsReferToSame(d, c.name)))) return true;
             }
             if (cat.allow_any_course) return true;
             return false;
@@ -161,7 +164,8 @@ export class GraduationAuditor {
         const addCourseToCategory = (
             item: CourseWithCredit,
             targetCat: GraduationCategoryRule & { id: string },
-            note?: string
+            note?: string,
+            isOverflow = false
         ) => {
             const res = categoryResults.get(targetCat.id)!;
             if (targetCat.max_credits !== undefined && res.achieved_credits + item.credit > targetCat.max_credits) {
@@ -173,7 +177,7 @@ export class GraduationAuditor {
                         name: item.course.name.zh,
                         credit: allowable,
                         applied_to_category: targetCat.name,
-                        is_overflow: false,
+                        is_overflow: isOverflow,
                         note: `部分認列（達上限 ${targetCat.max_credits} 學分）`
                     });
                 }
@@ -195,7 +199,7 @@ export class GraduationAuditor {
                 name: item.course.name.zh,
                 credit: item.credit,
                 applied_to_category: targetCat.name,
-                is_overflow: false,
+                is_overflow: isOverflow,
                 ...(note ? { note } : {})
             });
         };
@@ -214,13 +218,14 @@ export class GraduationAuditor {
                 });
             if (inExplicitCodes) {
                 addCourseToCategory(item, matchedCats[0], "指定核心必修認列");
-                usedCourseCodes.add(item.course.code);
+                usedCourseCodes.add(itemCodeUpper);
             }
         }
 
         // Stage 4.2: Deficit-First Assignment for multi-match courses (routing around full capped categories)
         for (const item of validCourses) {
-            if (usedCourseCodes.has(item.course.code)) continue;
+            const itemCodeUpper = (item.course.code || "").toUpperCase();
+            if (usedCourseCodes.has(itemCodeUpper)) continue;
 
             const matchedCats = categories.filter((cat) => matchesCategory(item, cat));
             if (matchedCats.length === 0) continue;
@@ -239,7 +244,7 @@ export class GraduationAuditor {
 
             const chosenCat = deficientCats.length > 0 ? deficientCats[0] : candidates[0];
             addCourseToCategory(item, chosenCat);
-            usedCourseCodes.add(item.course.code);
+            usedCourseCodes.add(itemCodeUpper);
         }
 
         // Stage 4.3: Excess Credit Overflow Handling
@@ -291,19 +296,11 @@ export class GraduationAuditor {
         const fallbackCat = categories.find((c) => c.allow_any_course || c.name.includes("自由選修"));
 
         for (const item of validCourses) {
-            if (!usedCourseCodes.has(item.course.code)) {
+            const itemCodeUpper = (item.course.code || "").toUpperCase();
+            if (!usedCourseCodes.has(itemCodeUpper)) {
                 if (fallbackCat) {
-                    const res = categoryResults.get(fallbackCat.id)!;
-                    res.achieved_credits += item.credit;
-                    res.applied_courses.push({
-                        code: item.course.code,
-                        name: item.course.name.zh,
-                        credit: item.credit,
-                        applied_to_category: fallbackCat.name,
-                        is_overflow: true,
-                        note: "未受特定限制，自動認列為自由選修"
-                    });
-                    usedCourseCodes.add(item.course.code);
+                    addCourseToCategory(item, fallbackCat, "未受特定限制，自動認列為自由選修", true);
+                    usedCourseCodes.add(itemCodeUpper);
                 } else {
                     unusedCourses.push({
                         code: item.course.code,

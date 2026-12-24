@@ -6,7 +6,7 @@ import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { ValidationError } from "../types/errors.js";
 import { DATA_SOURCE_NOTICE } from "../utils/response.js";
-import { findMatchingCourses } from "../utils/courseHelpers.js";
+import { findMatchingCourses, toCleanString } from "../utils/courseHelpers.js";
 
 export const internationalTools: ToolDefinition[] = [
     {
@@ -88,7 +88,7 @@ export const internationalTools: ToolDefinition[] = [
                 },
                 categories: {
                     type: "object",
-                    description: "Object mapping domain category names to arrays of course codes (7-char code like '3002011' or 6-digit section id like '319712')"
+                    description: "Object mapping domain category names to arrays of course codes (7-char code like '3002011' or 6-digit section id like '319712'). For multi-semester courses sharing the same 7-char code, pass each semester's 6-digit section id so both semesters are counted."
                 }
             },
             required: ["conversion_rate", "categories"]
@@ -110,11 +110,60 @@ export const internationalTools: ToolDefinition[] = [
             const results: Record<string, any> = {};
             let grandTotalECTS = 0;
 
-            const seenById = new Map<string, { category: string; input: string; code: string; id?: string; name: string }>();
-            const seenByCode = new Map<string, { category: string; input: string; code: string; id?: string; name: string }>();
+            interface SeenEntry {
+                category: string;
+                input: string;
+                matchedBy: "id" | "code";
+                id?: string;
+                code: string;
+                sem?: string;
+                name: string;
+            }
+            const seenBySemId = new Map<string, SeenEntry>();
+            const seenByCode = new Map<string, SeenEntry[]>();
             const seenByName = new Map<string, { category: string; input: string; code: string; name: string }>();
             const warnings: string[] = [];
             const duplicatedExcluded: Array<Record<string, any>> = [];
+
+            const pushDuplicate = (
+                catCourses: any[],
+                cat: string,
+                rawInput: string,
+                course: any,
+                existing: SeenEntry,
+                reason: string
+            ) => {
+                catCourses.push({
+                    input: rawInput,
+                    id: course.id,
+                    code: course.code,
+                    name: course.name.zh,
+                    tw_credits: 0,
+                    ects: 0,
+                    sem: course._yearSem,
+                    status: "DUPLICATE_EXCLUDED",
+                    duplicate_of: {
+                        category: existing.category,
+                        input: existing.input,
+                        code: existing.code,
+                        id: existing.id,
+                        sem: existing.sem
+                    },
+                    reason
+                });
+                duplicatedExcluded.push({
+                    input: rawInput,
+                    id: course.id,
+                    code: course.code,
+                    name: course.name.zh,
+                    category: cat,
+                    duplicate_of_category: existing.category,
+                    duplicate_of_input: existing.input,
+                    duplicate_of_sem: existing.sem,
+                    reason
+                });
+                warnings.push(reason);
+            };
 
             for (const cat of Object.keys(categories)) {
                 const codes = categories[cat];
@@ -123,58 +172,80 @@ export const internationalTools: ToolDefinition[] = [
                 let catTW = 0;
                 const catCourses: any[] = [];
 
-                for (const code of codes) {
+                for (const rawCode of codes) {
+                    const code = toCleanString(rawCode);
+                    if (!code) continue;
                     const course = findMatchingCourses(allCourses, code)[0];
                     if (course) {
+                        const rawInputUpper = String(code).trim().toUpperCase();
                         const idKey = course.id ? course.id.trim().toUpperCase() : "";
                         const codeKey = course.code ? course.code.trim().toUpperCase() : "";
-                        const existing =
-                            (idKey ? seenById.get(idKey) : undefined) ||
-                            (codeKey ? seenByCode.get(codeKey) : undefined);
+                        const semKey = (course._yearSem || "").trim();
+                        const matchedBy: "id" | "code" = idKey && idKey === rawInputUpper ? "id" : "code";
+                        const semIdKey = idKey ? `${semKey}:${idKey}` : "";
 
-                        if (existing) {
-                            const reason = `課程「${course.name.zh}」（輸入: ${code}，code: ${course.code}${course.id ? `, id: ${course.id}` : ""}）與分類「${existing.category}」已計入之項目（輸入: ${existing.input}）重複，已排除不重複計入 ECTS。`;
-                            catCourses.push({
-                                input: code,
-                                id: course.id,
-                                code: course.code,
-                                name: course.name.zh,
-                                tw_credits: 0,
-                                ects: 0,
-                                sem: course._yearSem,
-                                status: "DUPLICATE_EXCLUDED",
-                                duplicate_of: {
-                                    category: existing.category,
-                                    input: existing.input,
-                                    code: existing.code,
-                                    id: existing.id
-                                },
-                                reason
-                            });
-                            duplicatedExcluded.push({
-                                input: code,
-                                id: course.id,
-                                code: course.code,
-                                name: course.name.zh,
-                                category: cat,
-                                duplicate_of_category: existing.category,
-                                duplicate_of_input: existing.input,
-                                reason
-                            });
-                            warnings.push(reason);
+                        const exactOffering = semIdKey ? seenBySemId.get(semIdKey) : undefined;
+                        const prevCodeEntries = codeKey ? seenByCode.get(codeKey) || [] : [];
+
+                        // Case 1: Exact same (semester, 6-digit id) offering (both passed by 6-digit id)
+                        if (exactOffering && matchedBy === "id" && exactOffering.matchedBy === "id") {
+                            const reason = `課程「${course.name.zh}」（6 碼課號: ${course.id}${course._yearSem ? `，${course._yearSem}` : ""}）與分類「${exactOffering.category}」已計入之相同開課重複，已排除不重複計入 ECTS。`;
+                            pushDuplicate(catCourses, cat, code, course, exactOffering, reason);
                             continue;
                         }
 
-                        const entry = {
+                        // Case 2: Same bare 7-char code passed twice (ambiguous: retake vs multi-semester)
+                        const prevBareCode = prevCodeEntries.find((e) => e.matchedBy === "code");
+                        if (matchedBy === "code" && prevBareCode) {
+                            const reason = `7 碼科目代碼 '${course.code}'（${course.name.zh}）重複傳入（前次位於分類「${prevBareCode.category}」），系統無法分辨為重修／誤填或上下學期共用代碼之不同修課，目前暫排除不重複計入 ECTS；若為不同學期各修一次（皆須計入），請改傳各學期的 6 碼開課課號 (id)。`;
+                            pushDuplicate(catCourses, cat, code, course, prevBareCode, reason);
+                            continue;
+                        }
+
+                        // Case 3: Mixed 6-digit id and bare 7-char code for the same subject
+                        if (
+                            (matchedBy === "code" && prevCodeEntries.length > 0) ||
+                            (matchedBy === "id" && prevBareCode)
+                        ) {
+                            const existing = matchedBy === "code" ? prevCodeEntries[0] : prevBareCode!;
+                            const reason = `課程「${course.name.zh}」（輸入: ${code}，code: ${course.code}${course.id ? `, id: ${course.id}` : ""}）與分類「${existing.category}」已計入之項目（輸入: ${existing.input}）為相同科目代碼（混用 6 碼課號與 7 碼代碼），已暫排除避免重複計入；若為不同學期各修一次，請兩筆皆改傳各自學期的 6 碼開課課號 (id)。`;
+                            pushDuplicate(catCourses, cat, code, course, existing, reason);
+                            continue;
+                        }
+
+                        // Case 4: Both passed as DIFFERENT (semester, 6-digit id) sharing the same 7-char code -> COUNT BOTH + warn
+                        if (matchedBy === "id" && prevCodeEntries.length > 0) {
+                            for (const prev of prevCodeEntries) {
+                                if (prev.sem !== course._yearSem) {
+                                    warnings.push(
+                                        `跨學期同代碼提醒：分類「${cat}」的「${course.name.zh}」（6 碼課號: ${course.id}，${course._yearSem || "未知學期"}）與分類「${prev.category}」已計入的「${prev.name}」（6 碼課號: ${prev.id}，${prev.sem || "未知學期"}）共用 7 碼科目代碼 ${course.code} 但屬於不同學期開課，目前兩筆皆計入 ECTS；若為重修（不應重複採計學分），請自行移除其中一筆。`
+                                    );
+                                } else {
+                                    warnings.push(
+                                        `同學期同代碼提醒：分類「${cat}」的「${course.name.zh}」（6 碼課號: ${course.id}，${course._yearSem || "未知學期"}）與分類「${prev.category}」已計入的「${prev.name}」（6 碼課號: ${prev.id}，${prev.sem || "未知學期"}）為同學期相同科目代碼的不同班別，目前兩筆皆計入 ECTS，請確認是否誤填同課不同班。`
+                                    );
+                                }
+                            }
+                        }
+
+                        const entry: SeenEntry = {
                             category: cat,
                             input: code,
+                            matchedBy,
                             code: course.code,
                             id: course.id,
+                            sem: course._yearSem,
                             name: course.name.zh
                         };
-                        if (idKey) seenById.set(idKey, entry);
-                        if (codeKey) seenByCode.set(codeKey, entry);
+                        if (semIdKey) seenBySemId.set(semIdKey, entry);
+                        if (codeKey) {
+                            if (!seenByCode.has(codeKey)) {
+                                seenByCode.set(codeKey, []);
+                            }
+                            seenByCode.get(codeKey)!.push(entry);
+                        }
 
+                        // Case 5: Different 7-char code with identical normalized Chinese name -> soft warning
                         const normName = (course.name?.zh || "").replace(/\s+/g, "");
                         if (normName) {
                             const prev = seenByName.get(normName);

@@ -4,7 +4,7 @@
 import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { ValidationError } from "../types/errors.js";
-import { extractProgramCourseIds } from "../utils/courseHelpers.js";
+import { extractProgramCourseIds, normalizeYearSem, toCleanString } from "../utils/courseHelpers.js";
 
 export const departmentTools: ToolDefinition[] = [
     {
@@ -20,10 +20,8 @@ export const departmentTools: ToolDefinition[] = [
             required: ["year", "sem"]
         },
         handler: async (args: any) => {
-            const { year, sem, keyword } = args;
-            if (!year || !sem) {
-                throw new ValidationError("year/sem", "請提供學年 (year) 與學期 (sem)。");
-            }
+            const { year, sem } = normalizeYearSem(args.year, args.sem);
+            const keyword = toCleanString(args.keyword) || undefined;
             return defaultCourseService.getDepartments(year, sem, keyword);
         }
     },
@@ -39,10 +37,7 @@ export const departmentTools: ToolDefinition[] = [
             required: ["year", "sem"]
         },
         handler: async (args: any) => {
-            const { year, sem } = args;
-            if (!year || !sem) {
-                throw new ValidationError("year/sem", "請提供學年 (year) 與學期 (sem)。");
-            }
+            const { year, sem } = normalizeYearSem(args.year, args.sem);
 
             const programs = await defaultCourseService.getPrograms(year, sem);
             return programs.map((p) => {
@@ -69,9 +64,10 @@ export const departmentTools: ToolDefinition[] = [
             required: ["year", "sem", "program_id"]
         },
         handler: async (args: any) => {
-            const { year, sem, program_id } = args;
-            if (!year || !sem || !program_id) {
-                throw new ValidationError("year/sem/program_id", "請提供學年、學期與微學程代碼或名稱。");
+            const { year, sem } = normalizeYearSem(args.year, args.sem);
+            const program_id = toCleanString(args.program_id);
+            if (!program_id) {
+                throw new ValidationError("program_id", "請提供微學程代碼或名稱。");
             }
 
             return defaultCourseService.getProgramCourses(year, sem, program_id);

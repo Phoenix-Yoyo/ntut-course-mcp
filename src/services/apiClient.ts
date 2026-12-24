@@ -144,7 +144,9 @@ export class ApiClient {
                 const list: string[] = [];
                 const sortedYears = Object.keys(mainIndex).sort((a, b) => parseInt(b) - parseInt(a));
                 for (const year of sortedYears) {
-                    const sems = Array.isArray(mainIndex[year]) ? mainIndex[year] : [];
+                    const sems = Array.isArray(mainIndex[year])
+                        ? [...mainIndex[year]].sort((a, b) => parseInt(String(b), 10) - parseInt(String(a), 10))
+                        : [];
                     for (const sem of sems) {
                         list.push(`${year}/${sem}`);
                     }
@@ -173,7 +175,10 @@ export class ApiClient {
             if (years.length > 0) {
                 const list: string[] = [];
                 for (const y of years) {
-                    for (const s of res.data[y] || []) list.push(`${y}/${s}`);
+                    const sortedSems = Array.isArray(res.data[y])
+                        ? [...res.data[y]].sort((a: any, b: any) => parseInt(String(b), 10) - parseInt(String(a), 10))
+                        : [];
+                    for (const s of sortedSems) list.push(`${y}/${s}`);
                 }
                 this.availableSemestersCache = list;
 

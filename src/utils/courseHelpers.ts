@@ -2,6 +2,37 @@
 // Copyright (C) 2026 Yoyo
 
 import { Course, MicroProgram } from "../types/index.js";
+import { ValidationError } from "../types/errors.js";
+
+/**
+ * Safely coerce primitive values (string/number/boolean) to a trimmed string.
+ * Returns empty string for null, undefined, objects, or arrays.
+ */
+export function toCleanString(value: unknown): string {
+    if (typeof value === "string") return value.trim();
+    if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
+    if (typeof value === "boolean") return String(value);
+    return "";
+}
+
+/**
+ * Normalize and validate academic year (2-4 digits) and semester ('1', '2', or '3').
+ * Accepts strings or finite numbers and rejects path-traversal / malformed values.
+ */
+export function normalizeYearSem(year: unknown, sem: unknown): { year: string; sem: string } {
+    const y = toCleanString(year);
+    const s = toCleanString(sem);
+    if (!y || !s) {
+        throw new ValidationError("year/sem", "學年 (year) 與學期 (sem) 為必填參數。");
+    }
+    if (!/^\d{2,4}$/.test(y)) {
+        throw new ValidationError("year", `學年格式無效：'${y}'。請輸入民國年數字（如 '112'、'115'）。`);
+    }
+    if (!/^[123]$/.test(s)) {
+        throw new ValidationError("sem", `學期格式無效：'${s}'。請輸入 '1'、'2' 或 '3'。`);
+    }
+    return { year: y, sem: s };
+}
 
 export const COURSE_TYPE_LABELS: Record<string, string> = {
     "○": "部訂共同必修",
@@ -145,8 +176,8 @@ export function getCourseTypeLabel(rawCourseType?: string): string {
  * Match a raw courseType value against NTUT symbols, Chinese labels, or English aliases.
  */
 export function matchesCourseType(rawCourseType: string | undefined, query: string): boolean {
-    const raw = (rawCourseType || "").trim();
-    const q = (query || "").trim();
+    const raw = toCleanString(rawCourseType);
+    const q = toCleanString(query);
     if (!raw || !q) return false;
     if (raw === q) return true;
 
@@ -164,7 +195,7 @@ export function matchesCourseType(rawCourseType: string | undefined, query: stri
  * Prioritizes exact id match before falling back to code match.
  */
 export function findMatchingCourses(courses: Course[], identifier: string): Course[] {
-    const key = (identifier || "").trim().toUpperCase();
+    const key = toCleanString(identifier).toUpperCase();
     if (!key) return [];
 
     const byId = courses.filter((c) => c.id && c.id.toUpperCase() === key);
@@ -280,7 +311,7 @@ function stripDepartmentSuffix(name: string): string {
  * respecting explicit 系 / 所 suffix specificity when present.
  */
 export function expandDepartmentQuery(query: string): string[] {
-    const trimmed = (query || "").trim();
+    const trimmed = toCleanString(query);
     if (!trimmed) return [];
 
     const wantsDept = /(?:學系|系|學科|科)$/u.test(trimmed);
@@ -326,22 +357,37 @@ export function matchesDepartment(
     );
 }
 
+function stripClassOrDeptSuffix(name: string): string {
+    return name
+        .replace(/^職/u, "")
+        .replace(/(?:外國學生專班|外生專班|外生|專班)?[一二三四五六七][甲乙丙丁]?$/u, "")
+        .replace(/(?:外國學生專班|外生專班|外生|學士班|碩士班|博士班|學士學位學程|碩士學位學程|博士學位學程|學位學程|研究所|學系|學科|系|所|科)$/u, "")
+        .trim();
+}
+
 /**
- * Determine whether two department strings refer to the same NTUT department (e.g. '資訊工程系' vs '資工系' / '資工').
+ * Determine whether two department/class strings refer to the same NTUT department
+ * (e.g. '資訊工程系' vs '資工系'/'資工三', '互動設計系' vs '互動外生四'),
+ * without false substring matches like '工業工程與管理系' <-> '管理所'.
  */
 export function departmentsReferToSame(deptA: string, deptB: string): boolean {
-    const a = (deptA || "").trim();
-    const b = (deptB || "").trim();
+    const a = toCleanString(deptA);
+    const b = toCleanString(deptB);
     if (!a || !b) return false;
-    if (a.includes(b) || b.includes(a)) return true;
+    if (a.toLowerCase() === b.toLowerCase()) return true;
 
     const expandStems = (s: string): Set<string> => {
         const result = new Set<string>();
-        const stem = stripDepartmentSuffix(s);
-        if (stem) result.add(stem.toLowerCase());
+        const cleaned = stripClassOrDeptSuffix(s);
+        if (cleaned) {
+            result.add(cleaned.toLowerCase());
+            for (const tok of expandDepartmentQuery(cleaned)) {
+                const tokStem = stripClassOrDeptSuffix(tok);
+                if (tokStem) result.add(tokStem.toLowerCase());
+            }
+        }
         for (const tok of expandDepartmentQuery(s)) {
-            result.add(tok.toLowerCase());
-            const tokStem = stripDepartmentSuffix(tok);
+            const tokStem = stripClassOrDeptSuffix(tok);
             if (tokStem) result.add(tokStem.toLowerCase());
         }
         return result;
@@ -351,11 +397,6 @@ export function departmentsReferToSame(deptA: string, deptB: string): boolean {
     const stemsB = expandStems(b);
     for (const s of stemsA) {
         if (stemsB.has(s)) return true;
-        for (const t of stemsB) {
-            if (s.length >= 2 && t.length >= 2 && (s.includes(t) || t.includes(s))) {
-                return true;
-            }
-        }
     }
     return false;
 }
@@ -439,8 +480,8 @@ export function normalizeTimeSlotsMap(slots: Record<string, any> | undefined): R
  * including '中文', '英語', 'English', 'EMI', '雙語', etc.
  */
 export function matchesLanguage(rawLanguage: string | undefined, query: string): boolean {
-    const raw = (rawLanguage || "").trim();
-    const q = (query || "").trim();
+    const raw = toCleanString(rawLanguage);
+    const q = toCleanString(query);
     if (!q) return true;
     const ql = q.toLowerCase();
 

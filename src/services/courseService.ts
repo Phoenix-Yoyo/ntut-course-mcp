@@ -15,7 +15,8 @@ import {
     findMatchingCourses,
     findMatchingCoursesInLatestSemester,
     getCourseTypeLabel,
-    matchesDepartment
+    matchesDepartment,
+    toCleanString
 } from "../utils/courseHelpers.js";
 
 const COURSE_DATASETS = [
@@ -115,7 +116,9 @@ export class CourseService {
         const targets: Array<{ year: string; sem: string }> = [];
 
         for (const year of sortedYears) {
-            const sems = Array.isArray(mainIndex[year]) ? mainIndex[year] : [];
+            const sems = Array.isArray(mainIndex[year])
+                ? [...mainIndex[year]].sort((a, b) => parseInt(String(b), 10) - parseInt(String(a), 10))
+                : [];
             for (const sem of sems) {
                 targets.push({ year, sem: String(sem) });
             }
@@ -241,7 +244,7 @@ export class CourseService {
         courses: Partial<Course>[];
     }> {
         const programs = await this.getPrograms(year, sem);
-        const query = programIdOrName.trim();
+        const query = toCleanString(programIdOrName);
         const queryUpper = query.toUpperCase();
         const queryLower = query.toLowerCase();
 
@@ -266,17 +269,22 @@ export class CourseService {
             ? `關鍵字「${query}」共符合 ${partialMatches.length} 個微學程，目前回傳第一筆 [${program.id}] ${program.name}；其餘相符項目已列於 other_matched_programs，建議改傳精確微學程代碼。`
             : undefined;
 
-        const { ids, sourceField } = extractProgramCourseIds(program);
+        const { ids: rawIds, sourceField } = extractProgramCourseIds(program);
+        const ids = rawIds.map(toCleanString).filter(Boolean);
         const courses = await this.getSemesterCourses(year, sem);
-        const courseIdSet = new Set(ids);
-        const matched = courses.filter((c) => courseIdSet.has(c.id) || courseIdSet.has(c.code));
+        const courseIdSet = new Set(ids.map((x) => x.toUpperCase()));
+        const matched = courses.filter(
+            (c) =>
+                (Boolean(c.id) && courseIdSet.has(c.id.toUpperCase())) ||
+                (Boolean(c.code) && courseIdSet.has(c.code.toUpperCase()))
+        );
 
         const matchedKeySet = new Set<string>();
         for (const c of matched) {
-            if (c.id) matchedKeySet.add(c.id);
-            if (c.code) matchedKeySet.add(c.code);
+            if (c.id) matchedKeySet.add(c.id.toUpperCase());
+            if (c.code) matchedKeySet.add(c.code.toUpperCase());
         }
-        const unmatchedCourseIds = ids.filter((id) => !matchedKeySet.has(id));
+        const unmatchedCourseIds = ids.filter((id) => !matchedKeySet.has(id.toUpperCase()));
 
         let note: string | undefined;
         if (sourceField === "missing") {

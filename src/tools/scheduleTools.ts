@@ -5,7 +5,36 @@ import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { defaultApiClient } from "../services/apiClient.js";
 import { ValidationError } from "../types/errors.js";
-import { findMatchingCourses, normalizeTimeSlotsMap } from "../utils/courseHelpers.js";
+import { findMatchingCourses, normalizeTimeSlotsMap, normalizeYearSem, toCleanString } from "../utils/courseHelpers.js";
+
+const DAY_INDEX_MAP: Record<string, number> = {
+    sun: 0,
+    mon: 1,
+    tue: 2,
+    wed: 3,
+    thu: 4,
+    fri: 5,
+    sat: 6
+};
+
+/**
+ * Align a YYYYMMDD semester start date forward to the first occurrence of the target weekday.
+ */
+function alignStartDateToDay(startDateStr: string, dayKey: string): string {
+    const targetDow = DAY_INDEX_MAP[dayKey];
+    if (targetDow === undefined || !/^\d{8}$/.test(startDateStr)) {
+        return startDateStr;
+    }
+    const y = parseInt(startDateStr.slice(0, 4), 10);
+    const m = parseInt(startDateStr.slice(4, 6), 10) - 1;
+    const d = parseInt(startDateStr.slice(6, 8), 10);
+    const date = new Date(Date.UTC(y, m, d));
+    const delta = (targetDow - date.getUTCDay() + 7) % 7;
+    date.setUTCDate(date.getUTCDate() + delta);
+    return `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, "0")}${String(
+        date.getUTCDate()
+    ).padStart(2, "0")}`;
+}
 
 const PERIOD_TIMES: Record<string, { s: string; e: string }> = {
     "1": { s: "081000", e: "090000" },
@@ -57,10 +86,12 @@ export const scheduleTools: ToolDefinition[] = [
             required: ["year", "sem", "course_codes"]
         },
         handler: async (args: any) => {
-            const { year, sem, course_codes, custom_busy_slots } = args;
-            if (!year || !sem || !Array.isArray(course_codes)) {
-                throw new ValidationError("year/sem/course_codes", "請輸入完整的學年、學期與選課代碼陣列。");
+            const { year: rawYear, sem: rawSem, course_codes, custom_busy_slots } = args;
+            const { year, sem } = normalizeYearSem(rawYear, rawSem);
+            if (!Array.isArray(course_codes)) {
+                throw new ValidationError("course_codes", "請輸入完整的選課代碼陣列。");
             }
+            const cleanCodes = course_codes.map(toCleanString).filter(Boolean);
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
             const schedule: any[] = [];
@@ -70,6 +101,7 @@ export const scheduleTools: ToolDefinition[] = [
             const conflicts: string[] = [];
             const warnings: string[] = [];
             const ambiguousCodes: any[] = [];
+            const seenSectionIds = new Set<string>();
             const timeMap: Record<string, Record<string, string>> = {};
 
             // Register custom busy slots (normalized day keys and uppercase string periods)
@@ -83,7 +115,7 @@ export const scheduleTools: ToolDefinition[] = [
                 }
             }
 
-            for (const code of course_codes) {
+            for (const code of cleanCodes) {
                 const matches = findMatchingCourses(courses, code);
                 if (matches.length === 0) {
                     notFound.push(code);
@@ -91,6 +123,15 @@ export const scheduleTools: ToolDefinition[] = [
                 }
 
                 const c = matches[0];
+                const dedupKey = c.id || c.code;
+                if (seenSectionIds.has(dedupKey)) {
+                    warnings.push(
+                        `代碼 '${code}' 對應之課程「${c.name.zh}」（id: ${dedupKey}）已在課表中，已略過重複計入與自我衝堂檢查。`
+                    );
+                    continue;
+                }
+                seenSectionIds.add(dedupKey);
+
                 if (matches.length > 1) {
                     warnings.push(
                         `代碼 '${code}' 對應 ${matches.length} 個班別，目前僅暫以第一筆（id: ${c.id}，${c.name.zh}）檢查衝堂。請改傳 6 碼開課課號 (id) 以精準指定班別。`
@@ -166,10 +207,12 @@ export const scheduleTools: ToolDefinition[] = [
             required: ["year", "sem", "course_codes"]
         },
         handler: async (args: any) => {
-            const { year, sem, course_codes } = args;
-            if (!year || !sem || !Array.isArray(course_codes)) {
-                throw new ValidationError("year/sem/course_codes", "請提供欲匯出行事曆之學年、學期與課號陣列。");
+            const { year: rawYear, sem: rawSem, course_codes } = args;
+            const { year, sem } = normalizeYearSem(rawYear, rawSem);
+            if (!Array.isArray(course_codes)) {
+                throw new ValidationError("course_codes", "請提供欲匯出行事曆之課號陣列。");
             }
+            const cleanCodes = course_codes.map(toCleanString).filter(Boolean);
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
             const now = new Date();
@@ -197,14 +240,14 @@ export const scheduleTools: ToolDefinition[] = [
                         const matchedEvent = startEvents.find((e: any) => {
                             const d = new Date(e.start);
                             return (
-                                d.getFullYear() === expectedStartYear &&
-                                Math.abs(d.getMonth() + 1 - expectedStartMonth) <= 1
+                                d.getUTCFullYear() === expectedStartYear &&
+                                Math.abs(d.getUTCMonth() + 1 - expectedStartMonth) <= 1
                             );
                         });
                         if (matchedEvent) {
                             const d = new Date(matchedEvent.start);
-                            startDateStr = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(
-                                d.getDate()
+                            startDateStr = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(
+                                d.getUTCDate()
                             ).padStart(2, "0")}`;
                         }
                     }
@@ -217,7 +260,7 @@ export const scheduleTools: ToolDefinition[] = [
             const exportedKeys = new Set<string>();
             let eventsIcs = "";
 
-            for (const code of course_codes) {
+            for (const code of cleanCodes) {
                 const matches = findMatchingCourses(courses, code);
                 if (matches.length === 0) {
                     icsWarnings.push(`Course code '${code}' not found in ${year}/${sem}.`);
@@ -243,6 +286,7 @@ export const scheduleTools: ToolDefinition[] = [
                     const periods = c.time[rawDay];
                     if (!periods || periods.length === 0) continue;
                     const byDay = DAY_MAP[day] || "MO";
+                    const eventDateStr = alignStartDateToDay(startDateStr, day);
 
                     for (const rawP of periods) {
                         const p = String(rawP).trim().toUpperCase();
@@ -251,6 +295,7 @@ export const scheduleTools: ToolDefinition[] = [
                             icsWarnings.push(`Unrecognized period '${p}' for course ${c.name.zh} (${c.code}) on ${day}.`);
                             continue;
                         }
+                        const sanitizeIcs = (s: string) => String(s || "").replace(/\r?\n/g, " ");
                         const locations = (c.classroom || []).map((cr: any) => cr.name).join(", ");
                         const descLine = isAmbiguous
                             ? `DESCRIPTION:WARNING: Code '${code}' matched ${matches.length} sections\\; exported id ${c.id}. Pass 6-digit id to specify another section.\n`
@@ -258,11 +303,11 @@ export const scheduleTools: ToolDefinition[] = [
                         eventsIcs +=
                             `BEGIN:VEVENT\n` +
                             `UID:${c.id || c.code}-${day}-${p}@ntut\n` +
-                            `SUMMARY:${c.name.zh}\n` +
+                            `SUMMARY:${sanitizeIcs(c.name.zh)}\n` +
                             `RRULE:FREQ=WEEKLY;BYDAY=${byDay}\n` +
-                            `DTSTART:${startDateStr}T${pt.s}\n` +
-                            `DTEND:${startDateStr}T${pt.e}\n` +
-                            `LOCATION:${locations}\n` +
+                            `DTSTART:${eventDateStr}T${pt.s}\n` +
+                            `DTEND:${eventDateStr}T${pt.e}\n` +
+                            `LOCATION:${sanitizeIcs(locations)}\n` +
                             descLine +
                             `END:VEVENT\n`;
                     }
@@ -294,13 +339,15 @@ export const scheduleTools: ToolDefinition[] = [
             required: ["year", "sem", "course_codes"]
         },
         handler: async (args: any) => {
-            const { year, sem, course_codes } = args;
-            if (!year || !sem || !Array.isArray(course_codes)) {
-                throw new ValidationError("year/sem/course_codes", "請提供學年、學期與欲查詢的課號清單。");
+            const { year: rawYear, sem: rawSem, course_codes } = args;
+            const { year, sem } = normalizeYearSem(rawYear, rawSem);
+            if (!Array.isArray(course_codes)) {
+                throw new ValidationError("course_codes", "請提供欲查詢的課號清單。");
             }
+            const cleanCodes = course_codes.map(toCleanString).filter(Boolean);
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
-            return course_codes.flatMap<any>((code: string) => {
+            return cleanCodes.flatMap<any>((code: string) => {
                 const matches = findMatchingCourses(courses, code);
                 if (matches.length === 0) {
                     return [{

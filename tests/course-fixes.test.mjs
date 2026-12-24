@@ -409,7 +409,7 @@ describe("Issue 4: micro-program courses (plural) parsing and empty-vs-schema di
 });
 
 describe("Issue 6: ECTS deduplication, warnings, and markdown export", () => {
-    it("deduplicates same course passed via 6-digit id and 7-char code and warns across categories", async () => {
+    it("deduplicates same 6-digit id and mixed id/code while preserving distinct multi-semester offerings", async () => {
         const ai = makeCourse({
             id: "318274",
             code: "2B05003",
@@ -424,49 +424,122 @@ describe("Issue 6: ECTS deduplication, warnings, and markdown export", () => {
             credit: "3.0",
             _yearSem: "112/1"
         });
-
-        await withStubbedService({ getAllCourses: async () => [ai, aiOtherCode] }, async () => {
-            const ectsTool = getTool(internationalTools, "evaluate_ects_plan");
-            const res = await ectsTool.handler({
-                conversion_rate: 1.5,
-                categories: {
-                    "AI Core": ["318274", "2B05003"],
-                    "CS Electives": ["318274", "3604056"]
-                }
-            });
-
-            // ai counted once (3 cr = 4.5 ECTS), aiOtherCode counted once (3 cr = 4.5 ECTS)
-            assert.equal(res["AI Core"].total_tw_credits, 3);
-            assert.equal(res["AI Core"].total_ects, 4.5);
-            assert.equal(res["AI Core"].courses[1].status, "DUPLICATE_EXCLUDED");
-
-            assert.equal(res["CS Electives"].total_tw_credits, 3);
-            assert.equal(res["CS Electives"].total_ects, 4.5);
-            assert.equal(res["CS Electives"].courses[0].status, "DUPLICATE_EXCLUDED");
-
-            assert.equal(res.Grand_Total_ECTS, 9);
-            assert.equal(res.duplicated_courses_excluded.length, 2);
-            // 2 duplicate warnings + 1 same-name soft warning
-            assert.equal(res.warnings.length, 3);
-            assert.ok(res.warnings.some((w) => w.includes("同名課程提醒")));
-
-            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ntut-ects-md-"));
-            const prevDir = process.env.NTUT_COURSE_EXPORT_DIR;
-            process.env.NTUT_COURSE_EXPORT_DIR = tmpDir;
-            try {
-                const exportTool = getTool(internationalTools, "export_markdown_appendix");
-                const out = await exportTool.handler({ file_path: "plan.md", ects_plan_result: res });
-                const md = fs.readFileSync(out.destination, "utf8");
-                assert.ok(!md.includes("### Category: warnings"));
-                assert.ok(!md.includes("### Category: duplicated_courses_excluded"));
-                assert.ok(md.includes("## Warnings"));
-                assert.ok(md.includes("Duplicate Excluded"));
-            } finally {
-                if (prevDir === undefined) delete process.env.NTUT_COURSE_EXPORT_DIR;
-                else process.env.NTUT_COURSE_EXPORT_DIR = prevDir;
-                fs.rmSync(tmpDir, { recursive: true, force: true });
-            }
+        const archSem1 = makeCourse({
+            id: "349106",
+            code: "3900008",
+            name: { zh: "建築設計" },
+            credit: "4.0",
+            _yearSem: "114/1"
         });
+        const archSem2 = makeCourse({
+            id: "353793",
+            code: "3900008",
+            name: { zh: "建築設計" },
+            credit: "4.0",
+            _yearSem: "114/2"
+        });
+        const archSameSemOtherSection = makeCourse({
+            id: "353794",
+            code: "3900008",
+            name: { zh: "建築設計" },
+            credit: "4.0",
+            _yearSem: "114/2"
+        });
+
+        await withStubbedService(
+            { getAllCourses: async () => [ai, aiOtherCode, archSem1, archSem2, archSameSemOtherSection] },
+            async () => {
+                const ectsTool = getTool(internationalTools, "evaluate_ects_plan");
+
+                // 1. Same 6-digit id repeated -> excluded
+                const sameIdRes = await ectsTool.handler({
+                    conversion_rate: 1.5,
+                    categories: { AI: ["318274", "318274"] }
+                });
+                assert.equal(sameIdRes.Grand_Total_ECTS, 4.5);
+                assert.equal(sameIdRes.duplicated_courses_excluded.length, 1);
+                assert.equal(sameIdRes.AI.courses[1].status, "DUPLICATE_EXCLUDED");
+
+                // 2. Mixed 6-digit id + 7-char code (both orders) -> excluded with hint to pass 6-digit id
+                for (const order of [["318274", "2B05003"], ["2B05003", "318274"]]) {
+                    const mixedRes = await ectsTool.handler({
+                        conversion_rate: 1.5,
+                        categories: { AI: order }
+                    });
+                    assert.equal(mixedRes.Grand_Total_ECTS, 4.5);
+                    assert.equal(mixedRes.duplicated_courses_excluded.length, 1);
+                    assert.ok(mixedRes.warnings[0].includes("6 碼"));
+                }
+
+                // 3. Same 7-char code across two different semesters with DIFFERENT 6-digit ids -> BOTH counted + warning
+                const multiSemRes = await ectsTool.handler({
+                    conversion_rate: 1.5,
+                    categories: { Design: ["349106", "353793"] }
+                });
+                assert.equal(multiSemRes.Design.total_tw_credits, 8);
+                assert.equal(multiSemRes.Design.total_ects, 12);
+                assert.equal(multiSemRes.Grand_Total_ECTS, 12);
+                assert.equal(multiSemRes.duplicated_courses_excluded.length, 0);
+                assert.equal(multiSemRes.warnings.length, 1);
+                assert.ok(multiSemRes.warnings[0].includes("跨學期同代碼提醒"));
+
+                // 4. Bare 7-char code passed twice -> excluded with warning recommending 6-digit id
+                const bareCodeRes = await ectsTool.handler({
+                    conversion_rate: 1.5,
+                    categories: { Design: ["3900008", "3900008"] }
+                });
+                assert.equal(bareCodeRes.Design.total_tw_credits, 4);
+                assert.equal(bareCodeRes.Grand_Total_ECTS, 6);
+                assert.equal(bareCodeRes.duplicated_courses_excluded.length, 1);
+                assert.ok(bareCodeRes.warnings[0].includes("無法分辨為重修／誤填或上下學期"));
+                assert.ok(bareCodeRes.warnings[0].includes("6 碼"));
+
+                // 5. Same 7-char code, different 6-digit ids in SAME semester -> both counted + same-semester warning
+                const sameSemDiffSec = await ectsTool.handler({
+                    conversion_rate: 1.5,
+                    categories: { Design: ["353793", "353794"] }
+                });
+                assert.equal(sameSemDiffSec.Grand_Total_ECTS, 12);
+                assert.equal(sameSemDiffSec.duplicated_courses_excluded.length, 0);
+                assert.ok(sameSemDiffSec.warnings[0].includes("同學期同代碼提醒"));
+
+                // 6. Cross-category duplicate + distinct-code same-name soft warning + markdown export
+                const res = await ectsTool.handler({
+                    conversion_rate: 1.5,
+                    categories: {
+                        "AI Core": ["318274", "2B05003"],
+                        "CS Electives": ["318274", "3604056"]
+                    }
+                });
+                assert.equal(res["AI Core"].total_tw_credits, 3);
+                assert.equal(res["AI Core"].total_ects, 4.5);
+                assert.equal(res["AI Core"].courses[1].status, "DUPLICATE_EXCLUDED");
+                assert.equal(res["CS Electives"].total_tw_credits, 3);
+                assert.equal(res["CS Electives"].total_ects, 4.5);
+                assert.equal(res["CS Electives"].courses[0].status, "DUPLICATE_EXCLUDED");
+                assert.equal(res.Grand_Total_ECTS, 9);
+                assert.equal(res.duplicated_courses_excluded.length, 2);
+                assert.equal(res.warnings.length, 3);
+                assert.ok(res.warnings.some((w) => w.includes("同名課程提醒")));
+
+                const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ntut-ects-md-"));
+                const prevDir = process.env.NTUT_COURSE_EXPORT_DIR;
+                process.env.NTUT_COURSE_EXPORT_DIR = tmpDir;
+                try {
+                    const exportTool = getTool(internationalTools, "export_markdown_appendix");
+                    const out = await exportTool.handler({ file_path: "plan.md", ects_plan_result: res });
+                    const md = fs.readFileSync(out.destination, "utf8");
+                    assert.ok(!md.includes("### Category: warnings"));
+                    assert.ok(!md.includes("### Category: duplicated_courses_excluded"));
+                    assert.ok(md.includes("## Warnings"));
+                    assert.ok(md.includes("Duplicate Excluded"));
+                } finally {
+                    if (prevDir === undefined) delete process.env.NTUT_COURSE_EXPORT_DIR;
+                    else process.env.NTUT_COURSE_EXPORT_DIR = prevDir;
+                    fs.rmSync(tmpDir, { recursive: true, force: true });
+                }
+            }
+        );
     });
 });
 
@@ -872,6 +945,331 @@ describe("Audit Fixes: departments, ICS N-period, classrooms, prerequisites, gra
         );
         await assert.rejects(
             () => ectsTool.handler({ conversion_rate: -1.5, categories: {} }),
+            { code: "INVALID_PARAMETER" }
+        );
+    });
+});
+
+describe("Deep Adversarial Audit Fixes", () => {
+    it("sorts semesters descending (115/2 before 115/1) in CourseService.getAllCourses", async () => {
+        const cSem1 = makeCourse({ id: "360001", code: "C999", _yearSem: "115/1" });
+        const cSem2 = makeCourse({ id: "369001", code: "C999", _yearSem: "115/2" });
+        const mockClient = {
+            fetchJson: async (p) => {
+                if (p === "/main.json") return { "115": ["1", "2"] };
+                if (p === "/115/1/main.json") return [cSem1];
+                if (p === "/115/2/main.json") return [cSem2];
+                return [];
+            },
+            getAvailableSemesters: async () => ["115/2", "115/1"]
+        };
+        const svc = new CourseService(mockClient);
+        const all = await svc.getAllCourses();
+        assert.deepEqual(all.map((c) => c._yearSem), ["115/2", "115/1"]);
+        const latest = await svc.findCourses("C999");
+        assert.deepEqual(latest.map((c) => c.id), ["369001"]);
+    });
+
+    it("evaluate_ects_plan routes mixed latest-sem 6-digit id + bare 7-char code to Case 3 warning", async () => {
+        const aiLatest = makeCourse({
+            id: "360754",
+            code: "2B05003",
+            name: { zh: "人工智慧" },
+            credit: "3.0",
+            _yearSem: "115/1"
+        });
+        await withStubbedService({ getAllCourses: async () => [aiLatest] }, async () => {
+            const ectsTool = getTool(internationalTools, "evaluate_ects_plan");
+            const res = await ectsTool.handler({
+                conversion_rate: 1.5,
+                categories: { AI: ["360754", "2B05003"] }
+            });
+            assert.equal(res.Grand_Total_ECTS, 4.5);
+            assert.equal(res.duplicated_courses_excluded.length, 1);
+            assert.ok(res.warnings[0].includes("混用 6 碼課號與 7 碼代碼"));
+        });
+    });
+
+    it("departmentsReferToSame eliminates false substring matches while keeping valid aliases", () => {
+        assert.equal(departmentsReferToSame("工業工程與管理系", "管理所"), false);
+        assert.equal(departmentsReferToSame("資訊與財金管理系", "管理所"), false);
+        assert.equal(departmentsReferToSame("環境工程與管理研究所", "管理所"), false);
+        assert.equal(departmentsReferToSame("資訊工程系", "資工三"), true);
+        assert.equal(departmentsReferToSame("互動設計系", "互動外生四"), true);
+    });
+
+    it("PrerequisiteParser fixes double negation, greedy 界限...系統, 上限40人/限25人, and DIVISION_RESTRICTION", () => {
+        // Double negation: 非資工系請勿選修 => ONLY 資工系 allowed
+        const csOk = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "非資工系請勿選修" }),
+            [],
+            { department: "資訊工程系" }
+        );
+        assert.equal(csOk.risk_level, "NONE");
+        assert.equal(csOk.parsed_rules[0].is_satisfied, true);
+
+        const meFail = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "非資工系請勿選修" }),
+            [],
+            { department: "機械工程系" }
+        );
+        assert.equal(meFail.risk_level, "HIGH");
+        assert.equal(meFail.parsed_rules[0].is_satisfied, false);
+
+        // Single negation: 不開放資工系選修 => 資工系 excluded
+        const csExcluded = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "不開放資工系選修" }),
+            [],
+            { department: "資訊工程系" }
+        );
+        assert.equal(csExcluded.risk_level, "HIGH");
+        assert.equal(csExcluded.parsed_rules[0].is_satisfied, false);
+
+        const meAllowed = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "不開放資工系選修" }),
+            [],
+            { department: "機械工程系" }
+        );
+        assert.equal(meAllowed.risk_level, "NONE");
+
+        // Live 115/1 false positives must emit 0 rules
+        for (const notes of [
+            "剝土比及露天開採界限之計算、露天開採爆破設計、邊坡穩定設計、物料搬運機械選擇、現場實習、捲揚系統設計",
+            "土木三甲乙合開/上限40人/適合大三大四修讀",
+            "網路預選限25人(大學部)"
+        ]) {
+            const a = PrerequisiteParser.auditCourse(makeCourse({ notes }), [], undefined);
+            assert.equal(a.parsed_rules.length, 0, `Expected 0 rules for: ${notes}`);
+            assert.equal(a.risk_level, "NONE");
+        }
+
+        // DIVISION_RESTRICTION with student_profile.division
+        const divFail = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "限進修部學生選修" }),
+            [],
+            { division: "日間部" }
+        );
+        assert.equal(divFail.risk_level, "HIGH");
+        assert.equal(divFail.parsed_rules[0].type, "DIVISION_RESTRICTION");
+        assert.equal(divFail.parsed_rules[0].is_satisfied, false);
+
+        const divOk = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "限進修部學生選修" }),
+            [],
+            { division: "進修部" }
+        );
+        assert.equal(divOk.risk_level, "NONE");
+        assert.equal(divOk.parsed_rules[0].is_satisfied, true);
+    });
+
+    it("validate_schedule deduplicates repeated course without self-conflict", async () => {
+        const ai = makeCourse({
+            id: "318274",
+            code: "2B05003",
+            name: { zh: "人工智慧" },
+            credit: "3.0",
+            hours: "3",
+            time: { mon: ["3"] }
+        });
+        await withStubbedService({ getSemesterCourses: async () => [ai] }, async () => {
+            const valTool = getTool(scheduleTools, "validate_schedule");
+            const res = await valTool.handler({
+                year: "112",
+                sem: "1",
+                course_codes: ["318274", "2B05003"]
+            });
+            assert.equal(res.status, "VALID");
+            assert.equal(res.is_conflict_free, true);
+            assert.equal(res.totalCredits, 3);
+            assert.equal(res.conflicts.length, 0);
+            assert.equal(res.warnings.length, 1);
+        });
+    });
+
+    it("GraduationAuditor enforces fallbackCat.max_credits and resolves department aliases", () => {
+        const catalog = [
+            makeCourse({ id: "1", code: "C1", name: { zh: "課1" }, credit: "3.0", class: [{ name: "資工三" }] }),
+            makeCourse({ id: "2", code: "F1", name: { zh: "自由1" }, credit: "3.0", class: [{ name: "英文二" }] }),
+            makeCourse({ id: "3", code: "F2", name: { zh: "自由2" }, credit: "3.0", class: [{ name: "英文二" }] })
+        ];
+        const report = GraduationAuditor.audit(
+            {
+                total_credits: 6,
+                categories: [
+                    { id: "cs", name: "資工", min_credits: 3, departments: ["資訊工程系"] },
+                    { id: "free", name: "自由選修", min_credits: 3, max_credits: 3, allow_any_course: true }
+                ]
+            },
+            ["C1", "F1", "F2"],
+            catalog
+        );
+        const cs = report.categories.find((c) => c.category_id === "cs");
+        const free = report.categories.find((c) => c.category_id === "free");
+        assert.equal(cs.achieved_credits, 3);
+        assert.equal(free.achieved_credits, 3);
+        assert.equal(free.capped_credits, 3);
+        assert.equal(report.total_credits_achieved, 6);
+    });
+
+    it("get_course_history paginates with notice and RegulationService handles NaN limit safely", async () => {
+        const hist = [
+            makeCourse({ id: "1", code: "C1", name: { zh: "演算法" }, _yearSem: "115/1" }),
+            makeCourse({ id: "2", code: "C1", name: { zh: "演算法" }, _yearSem: "114/1" }),
+            makeCourse({ id: "3", code: "C1", name: { zh: "演算法" }, _yearSem: "113/1" })
+        ];
+        await withStubbedService({ getAllCourses: async () => hist }, async () => {
+            const histTool = getTool(courseSearchTools, "get_course_history");
+            const res = await histTool.handler({ course_name: "演算法", limit: 2, offset: 0 });
+            const wrapped = createSuccessResponse(res);
+            assert.equal(JSON.parse(wrapped.content[0].text).length, 2);
+            assert.ok(wrapped.content[1].text.includes("Showing 2 of 3"));
+        });
+
+        const regSvc = new RegulationService();
+        const regs = await regSvc.searchRegulations({ limit: NaN });
+        assert.ok(regs.length > 0 && regs.length <= 50);
+    });
+
+    it("PrerequisiteParser eliminates PE/Accounting/no-prereq/English-prose/instructor-consent/glued-syllabus bugs", () => {
+        for (const noRuleText of [
+            "四技四年級上學期實施選修專項分組教學，課程修畢有一學分並計入畢業學分內",
+            "修畢本課程之後能瞭解會計學之基本原理，會計資料處理及財務報表產生之整個過程",
+            "先修課程：無",
+            "Prerequisite: None",
+            "Having an intimate relationship is a prerequisite for growing mature."
+        ]) {
+            const a = PrerequisiteParser.auditCourse(makeCourse({ notes: noRuleText }), [], undefined);
+            assert.equal(a.parsed_rules.length, 0, `Expected 0 rules for: ${noRuleText}`);
+            assert.equal(a.risk_level, "NONE");
+        }
+
+        // Instructor consent only -> ENROLLMENT_RESTRICTION, not fake HARD_PREREQUISITE
+        for (const consentText of ["先修課程：負責教授同意", "Prerequisite: Consent of Instructor"]) {
+            const a = PrerequisiteParser.auditCourse(makeCourse({ notes: consentText }), [], undefined);
+            assert.equal(a.parsed_rules.length, 1);
+            assert.equal(a.parsed_rules[0].type, "ENROLLMENT_RESTRICTION");
+            assert.equal(a.parsed_rules[0].course_candidates, undefined);
+        }
+
+        // Glued syllabus text truncated cleanly at instructor consent
+        const gluedZh = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "先修課程:4402025或負責教授同意底盤動力系統，行駛阻力、驅動力" }),
+            [],
+            undefined
+        );
+        assert.equal(gluedZh.parsed_rules[0].type, "HARD_PREREQUISITE");
+        assert.deepEqual(gluedZh.parsed_rules[0].course_candidates, ["4402025"]);
+        assert.equal(gluedZh.parsed_rules[0].logic_operator, "AND");
+        assert.ok(gluedZh.parsed_rules[0].description.includes("負責教授同意"));
+
+        // Instructor consent must not flip multi-course AND prerequisite into OR
+        const andWithConsent = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "先修課程：動態分析與模擬或負責教授同意" }),
+            [],
+            undefined
+        );
+        assert.equal(andWithConsent.parsed_rules[0].type, "HARD_PREREQUISITE");
+        assert.deepEqual(andWithConsent.parsed_rules[0].course_candidates, ["動態分析", "模擬"]);
+        assert.equal(andWithConsent.parsed_rules[0].logic_operator, "AND");
+        assert.ok(andWithConsent.parsed_rules[0].description.includes("且"));
+        assert.ok(andWithConsent.parsed_rules[0].description.includes("負責教授同意"));
+
+        // Short combined text containing "先修課程：無" must NOT drop a real restriction in another clause
+        const shortMixed = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "限本系生", description: { zh: "先修課程：無" } }),
+            [],
+            undefined
+        );
+        assert.equal(shortMixed.parsed_rules.length, 1);
+        assert.equal(shortMixed.parsed_rules[0].type, "DEPARTMENT_RESTRICTION");
+        assert.equal(shortMixed.risk_level, "MEDIUM");
+
+        const gluedEn = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "Prerequisite: ME111 or Consent of InstructorIntroduction of the deformation, strain" }),
+            [],
+            undefined
+        );
+        assert.equal(gluedEn.parsed_rules[0].type, "HARD_PREREQUISITE");
+        assert.deepEqual(gluedEn.parsed_rules[0].course_candidates, ["ME111"]);
+
+        // Clean target_restriction capture without 主修 or parentheses
+        const arch = PrerequisiteParser.auditCourse(
+            makeCourse({ notes: "建築一和創意一合開(限主修建築系選課)" }),
+            [],
+            undefined
+        );
+        assert.equal(arch.parsed_rules[0].type, "DEPARTMENT_RESTRICTION");
+        assert.equal(arch.parsed_rules[0].target_restriction, "建築系");
+    });
+
+    it("export_schedule_ics aligns DTSTART to the event weekday instead of semester opening day", async () => {
+        const monCourse = makeCourse({
+            id: "1001",
+            code: "MON1",
+            name: { zh: "週一課" },
+            time: { mon: ["1"], wed: ["2"] }
+        });
+        const origFetch = defaultApiClient.fetchJson;
+        defaultApiClient.fetchJson = async (p) => {
+            if (p === "/calendar.json") {
+                return [{ summary: "開學正式上課", start: "2026-09-07T00:00:00.000Z" }]; // Monday
+            }
+            return null;
+        };
+        try {
+            await withStubbedService({ getSemesterCourses: async () => [monCourse] }, async () => {
+                const icsTool = getTool(scheduleTools, "export_schedule_ics");
+                const ics = await icsTool.handler({ year: "115", sem: "1", course_codes: ["1001"] });
+                assert.ok(ics.includes("BYDAY=MO\nDTSTART:20260907T081000"), "Expected Monday start on 2026-09-07");
+                assert.ok(ics.includes("BYDAY=WE\nDTSTART:20260909T091000"), "Expected Wednesday start on 2026-09-09");
+            });
+        } finally {
+            defaultApiClient.fetchJson = origFetch;
+        }
+    });
+
+    it("coerces numeric inputs, rejects malformed year/sem, and validates graduation category credits", async () => {
+        const sample = makeCourse({ id: "318274", code: "2B05003", name: { zh: "人工智慧" } });
+        await withStubbedService({ getSemesterCourses: async () => [sample] }, async () => {
+            const searchTool = getTool(courseSearchTools, "search_courses");
+            const sRes = await searchTool.handler({ year: 115, sem: 1, keyword: 318274 });
+            assert.deepEqual(sRes.map((c) => c.id), ["318274"]);
+
+            const detailsTool = getTool(courseSearchTools, "get_course_details");
+            const dRes = await detailsTool.handler({ year: 115, sem: 1, course_code: 318274 });
+            assert.equal(dRes.id, "318274");
+
+            await assert.rejects(
+                () => searchTool.handler({ year: "../etc", sem: "1" }),
+                { code: "INVALID_PARAMETER" }
+            );
+            await assert.rejects(
+                () => searchTool.handler({ year: "115", sem: "9" }),
+                { code: "INVALID_PARAMETER" }
+            );
+        });
+
+        const gradTool = getTool(academicAuditTools, "check_graduation_requirements");
+        await assert.rejects(
+            () =>
+                gradTool.handler({
+                    rules: {
+                        total_credits: 3,
+                        categories: [{ name: "必修", min_credits: NaN }]
+                    },
+                    taken_courses: []
+                }),
+            { code: "INVALID_PARAMETER" }
+        );
+        await assert.rejects(
+            () =>
+                gradTool.handler({
+                    rules: {
+                        total_credits: 3,
+                        categories: [{ name: "必修", min_credits: -1 }]
+                    },
+                    taken_courses: []
+                }),
             { code: "INVALID_PARAMETER" }
         );
     });
