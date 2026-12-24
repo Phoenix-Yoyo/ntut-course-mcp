@@ -154,6 +154,7 @@ export class PrerequisiteParser {
             : "NONE";
 
         return {
+            course_id: course.id,
             course_code: course.code,
             course_name: course.name.zh,
             department_classes: course.class?.map((c) => c.name),

@@ -75,7 +75,7 @@ export class CourseNotFoundError extends McpError {
         super(
             "COURSE_NOT_FOUND",
             `${scope}查無下列課程代碼：${codes.join(", ")}。`,
-            "請確認課號是否正確（例如 6 碼數字代碼如 '318274'），或使用 search_courses 透過課程名稱關鍵字重新搜尋。",
+            "請確認課程代碼是否正確：可傳入 7 碼科目代碼（code，如 '3002011'、'2B05003'）或 6 碼開課課號（id，如 '319712'），或先使用 search_courses 透過課程名稱關鍵字重新搜尋。",
             { missing_codes: codes, year, sem }
         );
     }

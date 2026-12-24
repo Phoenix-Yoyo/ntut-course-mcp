@@ -9,6 +9,7 @@ import {
     AppliedCourseRecord,
     GraduationCategoryRule
 } from "../types/index.js";
+import { findMatchingCourses, matchesCourseType } from "./courseHelpers.js";
 
 interface CourseWithCredit {
     course: Course;
@@ -33,7 +34,7 @@ export class GraduationAuditor {
         const notFoundCodes: string[] = [];
 
         for (const code of takenCourseCodes) {
-            const match = allCoursesCatalog.find((c) => c.code === code);
+            const match = findMatchingCourses(allCoursesCatalog, code)[0];
             if (match) {
                 const credit = parseFloat(match.credit) || 0;
                 resolvedCourses.push({
@@ -124,11 +125,18 @@ export class GraduationAuditor {
 
         // Helper to check category matching
         const matchesCategory = (item: CourseWithCredit, cat: GraduationCategoryRule): boolean => {
-            const code = item.course.code;
-            if (cat.exclude_codes && cat.exclude_codes.includes(code)) return false;
-            if (cat.codes && cat.codes.includes(code)) return true;
+            const codeUpper = (item.course.code || "").toUpperCase();
+            const idUpper = (item.course.id || "").toUpperCase();
+            if (cat.exclude_codes) {
+                const excluded = cat.exclude_codes.map((x) => x.toUpperCase());
+                if (excluded.includes(codeUpper) || (idUpper && excluded.includes(idUpper))) return false;
+            }
+            if (cat.codes) {
+                const accepted = cat.codes.map((x) => x.toUpperCase());
+                if (accepted.includes(codeUpper) || (idUpper && accepted.includes(idUpper))) return true;
+            }
             if (cat.course_names && cat.course_names.some((kw) => item.course.name.zh.includes(kw))) return true;
-            if (cat.course_types && cat.course_types.includes(item.course.courseType)) return true;
+            if (cat.course_types && cat.course_types.some((t) => matchesCourseType(item.course.courseType, t))) return true;
             if (cat.departments && cat.departments.length > 0) {
                 const courseClasses = item.course.class || [];
                 if (courseClasses.some((c) => cat.departments!.some((d) => c.name.includes(d)))) return true;
@@ -141,7 +149,15 @@ export class GraduationAuditor {
         // Stage 4.1: Strictly required courses (single-match or explicit codes)
         for (const item of validCourses) {
             const matchedCats = categories.filter((cat) => matchesCategory(item, cat));
-            if (matchedCats.length === 1 && matchedCats[0].codes?.includes(item.course.code)) {
+            const itemCodeUpper = (item.course.code || "").toUpperCase();
+            const itemIdUpper = (item.course.id || "").toUpperCase();
+            const inExplicitCodes =
+                matchedCats.length === 1 &&
+                matchedCats[0].codes?.some((x) => {
+                    const u = x.toUpperCase();
+                    return u === itemCodeUpper || (Boolean(itemIdUpper) && u === itemIdUpper);
+                });
+            if (inExplicitCodes) {
                 const targetCat = matchedCats[0];
                 const res = categoryResults.get(targetCat.id)!;
                 res.achieved_credits += item.credit;

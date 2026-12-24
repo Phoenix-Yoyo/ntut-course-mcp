@@ -4,6 +4,12 @@
 import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { ValidationError, CourseNotFoundError } from "../types/errors.js";
+import {
+    findMatchingCourses,
+    getCourseTypeLabel,
+    isGraduateCourse,
+    matchesCourseType
+} from "../utils/courseHelpers.js";
 
 export const courseSearchTools: ToolDefinition[] = [
     {
@@ -16,7 +22,10 @@ export const courseSearchTools: ToolDefinition[] = [
                 sem: { type: "string", description: "Semester ('1' or '2')" },
                 keyword: { type: "string", description: "Search keyword in course name, description, or code" },
                 teacher: { type: "string", description: "Teacher name filter" },
-                courseType: { type: "string", description: "'必修' or '選修'" },
+                courseType: {
+                    type: "string",
+                    description: "Course type filter: accepts Chinese labels ('必修', '選修', '共同必修', '專業必修', '共同選修', '專業選修') or NTUT raw symbols ('○', '●', '△', '▲', '☆', '★')."
+                },
                 target_departments: { type: "array", items: { type: "string" }, description: "Target department names (e.g. ['資訊工程系'])" },
                 target_classes: { type: "array", items: { type: "string" }, description: "Target class names (e.g. ['資工三'])" },
                 graduate_only: { type: "boolean", description: "Filter for graduate-level courses only" },
@@ -65,7 +74,8 @@ export const courseSearchTools: ToolDefinition[] = [
                         (c.name.zh && c.name.zh.toLowerCase().includes(kw)) ||
                         (c.name.en && c.name.en.toLowerCase().includes(kw)) ||
                         (c.description?.zh && c.description.zh.toLowerCase().includes(kw)) ||
-                        c.code.includes(kw)
+                        (c.code && c.code.toLowerCase().includes(kw)) ||
+                        (c.id && c.id.toLowerCase().includes(kw))
                 );
             }
 
@@ -74,7 +84,7 @@ export const courseSearchTools: ToolDefinition[] = [
             }
 
             if (courseType) {
-                results = results.filter((c) => c.courseType === courseType);
+                results = results.filter((c) => matchesCourseType(c.courseType, courseType));
             }
 
             if (target_departments && target_departments.length > 0) {
@@ -95,9 +105,7 @@ export const courseSearchTools: ToolDefinition[] = [
             }
 
             if (graduate_only) {
-                results = results.filter((c) =>
-                    c.class.some((cls) => cls.name.includes("碩") || cls.name.includes("博") || cls.name.includes("研"))
-                );
+                results = results.filter((c) => isGraduateCourse(c));
             }
 
             if (min_credit !== undefined) {
@@ -137,13 +145,17 @@ export const courseSearchTools: ToolDefinition[] = [
             }
 
             return results.slice(0, 100).map((c) => ({
+                id: c.id,
                 code: c.code,
                 name: c.name,
                 credit: c.credit,
                 time: c.time,
                 courseType: c.courseType,
+                courseTypeLabel: getCourseTypeLabel(c.courseType),
+                classes: (c.class || []).map((cls) => cls.name),
                 teacher: c.teacher,
-                division: c._division
+                division: c._division,
+                ...(c._divisions && c._divisions.length > 0 ? { divisions: c._divisions } : {})
             }));
         }
     },
@@ -155,7 +167,10 @@ export const courseSearchTools: ToolDefinition[] = [
             properties: {
                 year: { type: "string" },
                 sem: { type: "string" },
-                course_code: { type: "string" }
+                course_code: {
+                    type: "string",
+                    description: "7-char subject code (code, e.g. '3002011') or unique 6-digit section ID (id, e.g. '319712')."
+                }
             },
             required: ["year", "sem", "course_code"]
         },
@@ -165,11 +180,20 @@ export const courseSearchTools: ToolDefinition[] = [
                 throw new ValidationError("year/sem/course_code", "學年、學期與課號為必填參數。");
             }
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
-            const course = courses.find((c) => c.code === course_code);
-            if (!course) {
+            const matches = findMatchingCourses(courses, course_code);
+            if (matches.length === 0) {
                 throw new CourseNotFoundError([course_code], year, sem);
             }
-            return course;
+            if (matches.length === 1) {
+                return matches[0];
+            }
+            return {
+                ...matches[0],
+                multiple_sections_found: true,
+                matched_count: matches.length,
+                warning: `代碼 '${course_code}' 在 ${year}/${sem} 共對應 ${matches.length} 個班別，已於 sections 回傳全部班別（頂層欄位僅為第一筆預覽）。若需精準指定單一班別，請改傳 6 碼開課課號 (id)，例如：${matches.slice(0, 5).map((m) => m.id).join(", ")}。`,
+                sections: matches
+            };
         }
     },
     {
@@ -180,7 +204,11 @@ export const courseSearchTools: ToolDefinition[] = [
             properties: {
                 year: { type: "string" },
                 sem: { type: "string" },
-                course_codes: { type: "array", items: { type: "string" } }
+                course_codes: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "List of 7-char subject codes (code) or unique 6-digit section IDs (id)."
+                }
             },
             required: ["year", "sem", "course_codes"]
         },
@@ -191,25 +219,34 @@ export const courseSearchTools: ToolDefinition[] = [
             }
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
-            return course_codes.map((code: string) => {
-                const c = courses.find((x) => x.code === code);
-                if (!c) {
-                    return {
+            return course_codes.flatMap<any>((code: string) => {
+                const matches = findMatchingCourses(courses, code);
+                if (matches.length === 0) {
+                    return [{
                         code,
                         status: "NOT_FOUND",
                         message: `在 ${year}/${sem} 學期中查無課號 ${code}`
-                    };
+                    }];
                 }
-                return {
+                return matches.map((c) => ({
+                    id: c.id,
                     code: c.code,
                     name: c.name.zh,
+                    classes: (c.class || []).map((cls) => cls.name).join(", "),
                     credit: c.credit,
                     hours: c.hours,
                     courseType: c.courseType,
+                    courseTypeLabel: getCourseTypeLabel(c.courseType),
                     teachers: c.teacher.map((t) => t.name).join(", "),
                     time: c.time,
-                    people: `${c.people} (Withdraw: ${c.peopleWithdraw})`
-                };
+                    people: `${c.people} (Withdraw: ${c.peopleWithdraw})`,
+                    ...(matches.length > 1
+                        ? {
+                              matched_sections_count: matches.length,
+                              warning: `代碼 '${code}' 對應 ${matches.length} 個班別，已列出全部班別；若只需比較特定班別請改傳 6 碼開課課號 (id)。`
+                          }
+                        : {})
+                }));
             });
         }
     },
@@ -236,7 +273,8 @@ export const courseSearchTools: ToolDefinition[] = [
                 (c) =>
                     (c.name.zh && c.name.zh.toLowerCase().includes(kw)) ||
                     (c.name.en && c.name.en.toLowerCase().includes(kw)) ||
-                    c.code.toLowerCase().includes(kw)
+                    (c.code && c.code.toLowerCase().includes(kw)) ||
+                    (c.id && c.id.toLowerCase().includes(kw))
             );
 
             if (teacher) {
@@ -245,8 +283,10 @@ export const courseSearchTools: ToolDefinition[] = [
 
             return matches.map((m) => ({
                 sem: m._yearSem,
+                id: m.id,
                 code: m.code,
                 name: m.name.zh,
+                classes: (m.class || []).map((cls) => cls.name).join(", "),
                 teachers: m.teacher.map((t) => t.name).join(", "),
                 people: m.people,
                 peopleWithdraw: m.peopleWithdraw

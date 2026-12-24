@@ -6,6 +6,12 @@ import { defaultCourseService } from "../services/courseService.js";
 import { GraduationAuditor } from "../utils/graduationAuditor.js";
 import { PrerequisiteParser } from "../utils/prerequisiteParser.js";
 import { ValidationError } from "../types/errors.js";
+import {
+    findMatchingCourses,
+    findMatchingCoursesInLatestSemester,
+    isExtensionCourse,
+    isGraduateCourse
+} from "../utils/courseHelpers.js";
 
 export const academicAuditTools: ToolDefinition[] = [
     {
@@ -56,7 +62,7 @@ export const academicAuditTools: ToolDefinition[] = [
                 taken_courses: {
                     type: "array",
                     items: { type: "string" },
-                    description: "List of completed course codes (e.g. ['318274', '3103021'])"
+                    description: "List of completed course codes (7-char code like '3002011'/'2B05003' or 6-digit section id like '319712')"
                 }
             },
             required: ["rules", "taken_courses"]
@@ -82,7 +88,7 @@ export const academicAuditTools: ToolDefinition[] = [
                 course_codes: {
                     type: "array",
                     items: { type: "string" },
-                    description: "Target course codes to inspect"
+                    description: "Target course identifiers to inspect (7-char code like '3002011' or unique 6-digit section id like '319712')"
                 },
                 taken_courses: {
                     type: "array",
@@ -109,11 +115,12 @@ export const academicAuditTools: ToolDefinition[] = [
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
             const audits = [];
+            const warnings: string[] = [];
             let totalWarnings = 0;
 
             for (const code of course_codes) {
-                const c = courses.find((x) => x.code === code);
-                if (!c) {
+                const matches = findMatchingCourses(courses, code);
+                if (matches.length === 0) {
                     audits.push({
                         course_code: code,
                         course_name: "查無此課程",
@@ -126,17 +133,26 @@ export const academicAuditTools: ToolDefinition[] = [
                     continue;
                 }
 
-                const audit = PrerequisiteParser.auditCourse(c, taken_courses || [], student_profile);
-                if (audit.risk_level !== "NONE") {
-                    totalWarnings++;
+                if (matches.length > 1) {
+                    warnings.push(
+                        `代碼 '${code}' 對應 ${matches.length} 個班別，已全部納入檢查；若只需檢查特定班別請改傳 6 碼開課課號 (id)。`
+                    );
                 }
-                audits.push(audit);
+
+                for (const c of matches) {
+                    const audit = PrerequisiteParser.auditCourse(c, taken_courses || [], student_profile);
+                    if (audit.risk_level !== "NONE") {
+                        totalWarnings++;
+                    }
+                    audits.push(audit);
+                }
             }
 
             return {
                 audited_count: audits.length,
                 total_risk_courses: totalWarnings,
                 overall_status: totalWarnings === 0 ? "PASSED_NO_RESTRICTIONS" : "RESTRICTIONS_DETECTED",
+                warnings,
                 courses: audits
             };
         }
@@ -147,42 +163,80 @@ export const academicAuditTools: ToolDefinition[] = [
         inputSchema: {
             type: "object",
             properties: {
-                course_codes: { type: "array", items: { type: "string" } }
+                course_codes: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "List of 7-char subject codes (code) or unique 6-digit section IDs (id)."
+                },
+                year: {
+                    type: "string",
+                    description: "Optional academic year (e.g. '115'). Provide with sem to scope lookup to a single semester."
+                },
+                sem: {
+                    type: "string",
+                    description: "Optional semester ('1' or '2'). Provide with year to scope lookup to a single semester."
+                }
             },
             required: ["course_codes"]
         },
         handler: async (args: any) => {
-            const { course_codes } = args;
+            const { course_codes, year, sem } = args;
             if (!Array.isArray(course_codes) || course_codes.length === 0) {
                 throw new ValidationError("course_codes", "請提供欲檢查的課號陣列。");
             }
 
-            const allCourses = await defaultCourseService.getAllCourses();
+            const useSemester = Boolean(year && sem);
+            const sourceCourses = useSemester
+                ? await defaultCourseService.getSemesterCourses(year, sem)
+                : await defaultCourseService.getAllCourses();
             const results = [];
 
             for (const code of course_codes) {
-                const course = allCourses.find((c) => c.code === code);
-                if (course) {
-                    const isExt =
-                        course._division === "進修部" ||
-                        course.class.some((cls) => cls.name.includes("進修") || cls.name.includes("夜"));
-                    const isGrad = course.class.some(
-                        (cls) => cls.name.includes("碩") || cls.name.includes("博") || cls.name.includes("研")
-                    );
+                const matches = useSemester
+                    ? findMatchingCourses(sourceCourses, code)
+                    : findMatchingCoursesInLatestSemester(sourceCourses, code);
+
+                if (matches.length === 0) {
                     results.push({
                         code,
+                        status: "NOT_FOUND",
+                        message: useSemester
+                            ? `在 ${year}/${sem} 學期中查無課號 ${code}`
+                            : `在歷史資料庫中查無課號 ${code}`
+                    });
+                    continue;
+                }
+
+                for (const course of matches) {
+                    results.push({
+                        id: course.id,
+                        code: course.code,
                         name: course.name.zh,
                         year_sem: course._yearSem,
                         division: course._division,
-                        is_extension_division: isExt,
-                        is_graduate_level: isGrad,
-                        classes: course.class.map((cls) => cls.name).join(", ")
+                        divisions: course._divisions,
+                        is_extension_division: isExtensionCourse(course),
+                        is_graduate_level: isGraduateCourse(course),
+                        classes: (course.class || []).map((cls) => cls.name).join(", "),
+                        ...(matches.length > 1
+                            ? {
+                                  matched_sections_count: matches.length,
+                                  warning: `代碼 '${code}' 對應 ${matches.length} 個班別，已列出全部班別；若只需檢查特定班別請改傳 6 碼開課課號 (id)。`
+                              }
+                            : {})
                     });
                 }
             }
 
-            // Deduplicate results by code
-            return Array.from(new Map(results.map((item) => [item.code, item])).values());
+            // Deduplicate results by semester + section id (fallback to code)
+            return Array.from(
+                new Map(
+                    results.map((item) => [
+                        `${"year_sem" in item ? item.year_sem || "" : ""}:${"id" in item ? item.id || item.code : item.code}`,
+                        item
+                    ])
+                ).values()
+            );
         }
     }
 ];

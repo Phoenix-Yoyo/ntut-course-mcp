@@ -4,6 +4,7 @@
 import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { ValidationError } from "../types/errors.js";
+import { extractProgramCourseIds } from "../utils/courseHelpers.js";
 
 export const departmentTools: ToolDefinition[] = [
     {
@@ -44,11 +45,15 @@ export const departmentTools: ToolDefinition[] = [
             }
 
             const programs = await defaultCourseService.getPrograms(year, sem);
-            return programs.map((p) => ({
-                id: p.id,
-                name: p.name,
-                course_count: p.course?.length || 0
-            }));
+            return programs.map((p) => {
+                const { ids } = extractProgramCourseIds(p);
+                return {
+                    id: p.id,
+                    name: p.name,
+                    course_count: ids.length,
+                    ...(p.link ? { link: p.link } : {})
+                };
+            });
         }
     },
     {

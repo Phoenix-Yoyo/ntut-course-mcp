@@ -5,6 +5,7 @@ import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { defaultApiClient } from "../services/apiClient.js";
 import { ValidationError } from "../types/errors.js";
+import { findMatchingCourses } from "../utils/courseHelpers.js";
 
 const PERIOD_TIMES: Record<string, { s: string; e: string }> = {
     "1": { s: "081000", e: "090000" },
@@ -42,7 +43,11 @@ export const scheduleTools: ToolDefinition[] = [
             properties: {
                 year: { type: "string" },
                 sem: { type: "string" },
-                course_codes: { type: "array", items: { type: "string" } },
+                course_codes: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "List of 7-char subject codes (code) or unique 6-digit section IDs (id). For multi-section courses, pass the 6-digit id to specify an exact section."
+                },
                 custom_busy_slots: {
                     type: "object",
                     description: "User busy times to check against, e.g. {'wed':['3','4'], 'fri':['5']}"
@@ -62,6 +67,8 @@ export const scheduleTools: ToolDefinition[] = [
             let totalHours = 0;
             const notFound: string[] = [];
             const conflicts: string[] = [];
+            const warnings: string[] = [];
+            const ambiguousCodes: any[] = [];
             const timeMap: Record<string, Record<string, string>> = {};
 
             // Register custom busy slots
@@ -75,15 +82,37 @@ export const scheduleTools: ToolDefinition[] = [
             }
 
             for (const code of course_codes) {
-                const c = courses.find((x) => x.code === code);
-                if (!c) {
+                const matches = findMatchingCourses(courses, code);
+                if (matches.length === 0) {
                     notFound.push(code);
                     continue;
                 }
 
+                const c = matches[0];
+                if (matches.length > 1) {
+                    warnings.push(
+                        `代碼 '${code}' 對應 ${matches.length} 個班別，目前僅暫以第一筆（id: ${c.id}，${c.name.zh}）檢查衝堂。請改傳 6 碼開課課號 (id) 以精準指定班別。`
+                    );
+                    ambiguousCodes.push({
+                        input: code,
+                        matched_count: matches.length,
+                        used_id: c.id,
+                        all_sections: matches.map((m) => ({
+                            id: m.id,
+                            code: m.code,
+                            name: m.name.zh,
+                            classes: (m.class || []).map((cls) => cls.name),
+                            teachers: (m.teacher || []).map((t) => t.name),
+                            time: m.time
+                        }))
+                    });
+                }
+
                 schedule.push({
+                    id: c.id,
                     code: c.code,
                     name: c.name.zh,
+                    classes: (c.class || []).map((cls) => cls.name),
                     credit: c.credit,
                     hours: c.hours,
                     time: c.time
@@ -114,6 +143,8 @@ export const scheduleTools: ToolDefinition[] = [
                 totalHours,
                 conflicts,
                 notFound,
+                warnings,
+                ambiguous_codes: ambiguousCodes,
                 schedule
             };
         }
@@ -178,14 +209,19 @@ export const scheduleTools: ToolDefinition[] = [
                 }
             }
 
-            let ics =
-                "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//NTUT Course MCP//EN\n" +
-                "X-WR-CALDESC:NTUT course data is not licensed under this project's MIT License; verify official information with NTUT.\n" +
-                "URL:https://github.com/gnehs/ntut-course-crawler-node\n";
+            const icsWarnings: string[] = [];
+            let eventsIcs = "";
 
             for (const code of course_codes) {
-                const c = courses.find((x) => x.code === code);
-                if (!c) continue;
+                const matches = findMatchingCourses(courses, code);
+                if (matches.length === 0) continue;
+                const c = matches[0];
+                const isAmbiguous = matches.length > 1;
+                if (isAmbiguous) {
+                    icsWarnings.push(
+                        `Code '${code}' matched ${matches.length} sections; exported first section (id: ${c.id}). Use 6-digit id for exact section.`
+                    );
+                }
 
                 for (const day of Object.keys(c.time || {})) {
                     const periods = c.time[day];
@@ -196,19 +232,31 @@ export const scheduleTools: ToolDefinition[] = [
                         const pt = PERIOD_TIMES[p];
                         if (!pt) continue;
                         const locations = (c.classroom || []).map((cr: any) => cr.name).join(", ");
-                        ics +=
+                        const descLine = isAmbiguous
+                            ? `DESCRIPTION:WARNING: Code '${code}' matched ${matches.length} sections\\; exported id ${c.id}. Pass 6-digit id to specify another section.\n`
+                            : "";
+                        eventsIcs +=
                             `BEGIN:VEVENT\n` +
-                            `UID:${c.code}-${day}-${p}@ntut\n` +
+                            `UID:${c.id || c.code}-${day}-${p}@ntut\n` +
                             `SUMMARY:${c.name.zh}\n` +
                             `RRULE:FREQ=WEEKLY;BYDAY=${byDay}\n` +
                             `DTSTART:${startDateStr}T${pt.s}\n` +
                             `DTEND:${startDateStr}T${pt.e}\n` +
                             `LOCATION:${locations}\n` +
+                            descLine +
                             `END:VEVENT\n`;
                     }
                 }
             }
 
+            let ics =
+                "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//NTUT Course MCP//EN\n" +
+                "X-WR-CALDESC:NTUT course data is not licensed under this project's MIT License; verify official information with NTUT.\n" +
+                "URL:https://github.com/gnehs/ntut-course-crawler-node\n";
+            for (const warning of icsWarnings) {
+                ics += `X-NTUT-WARNING:${warning}\n`;
+            }
+            ics += eventsIcs;
             ics += "END:VCALENDAR";
             return ics;
         }
@@ -232,20 +280,30 @@ export const scheduleTools: ToolDefinition[] = [
             }
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
-            return course_codes.map((code: string) => {
-                const c = courses.find((x) => x.code === code);
-                if (!c) {
-                    return {
+            return course_codes.flatMap<any>((code: string) => {
+                const matches = findMatchingCourses(courses, code);
+                if (matches.length === 0) {
+                    return [{
                         code,
                         status: "NOT_FOUND",
                         message: `在 ${year}/${sem} 查無此課號`
-                    };
+                    }];
                 }
-                return {
+                return matches.map((c) => ({
+                    id: c.id,
                     code: c.code,
                     name: c.name.zh,
-                    classrooms: (c.classroom || []).map((cr: any) => `${cr.name} (${cr.room || "無特定教室編號"})`)
-                };
+                    classes: (c.class || []).map((cls) => cls.name).join(", "),
+                    teachers: (c.teacher || []).map((t) => t.name).join(", "),
+                    time: c.time,
+                    classrooms: (c.classroom || []).map((cr: any) => `${cr.name} (${cr.room || "無特定教室編號"})`),
+                    ...(matches.length > 1
+                        ? {
+                              matched_sections_count: matches.length,
+                              warning: `代碼 '${code}' 對應 ${matches.length} 個班別，已列出全部班別；若只需查詢特定班別請改傳 6 碼開課課號 (id)。`
+                          }
+                        : {})
+                }));
             });
         }
     }

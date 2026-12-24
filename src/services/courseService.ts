@@ -10,6 +10,12 @@ import {
     CourseNotFoundError,
     UpstreamNetworkError
 } from "../types/errors.js";
+import {
+    extractProgramCourseIds,
+    findMatchingCourses,
+    findMatchingCoursesInLatestSemester,
+    getCourseTypeLabel
+} from "../utils/courseHelpers.js";
 
 const COURSE_DATASETS = [
     { file: "main.json", division: "日間部" },
@@ -62,18 +68,22 @@ export class CourseService {
             throw new SemesterNotFoundError(year, sem, availableSems);
         }
 
-        const seen = new Set<string>();
-        const mergedCourses: Course[] = [];
+        const mergedByKey = new Map<string, Course>();
 
         for (const course of datasets.flat()) {
             const key = course.id || `${course.code}:${course.name?.zh}:${JSON.stringify(course.time)}`;
-            if (!seen.has(key)) {
-                seen.add(key);
-                mergedCourses.push(course);
+            const existing = mergedByKey.get(key);
+            if (!existing) {
+                mergedByKey.set(key, {
+                    ...course,
+                    _divisions: course._division ? [course._division] : []
+                });
+            } else if (course._division && !existing._divisions?.includes(course._division)) {
+                existing._divisions = [...(existing._divisions || []), course._division];
             }
         }
 
-        return mergedCourses;
+        return Array.from(mergedByKey.values());
     }
 
     /**
@@ -140,15 +150,23 @@ export class CourseService {
     }
 
     /**
-     * Look up specific courses by code across semester or history
+     * Look up all matching course sections by 6-digit id or 7-char code across semester or history (latest semester).
      */
-    public async findCourse(code: string, year?: string, sem?: string): Promise<Course | undefined> {
+    public async findCourses(identifier: string, year?: string, sem?: string): Promise<Course[]> {
         if (year && sem) {
             const courses = await this.getSemesterCourses(year, sem);
-            return courses.find((c) => c.code === code);
+            return findMatchingCourses(courses, identifier);
         }
         const allCourses = await this.getAllCourses();
-        return allCourses.find((c) => c.code === code);
+        return findMatchingCoursesInLatestSemester(allCourses, identifier);
+    }
+
+    /**
+     * Look up first matching course by 6-digit id or 7-char code across semester or history.
+     */
+    public async findCourse(code: string, year?: string, sem?: string): Promise<Course | undefined> {
+        const matches = await this.findCourses(code, year, sem);
+        return matches[0];
     }
 
     /**
@@ -190,7 +208,6 @@ export class CourseService {
         const programs = await this.apiClient.fetchJson(programPath, { allow404: true });
 
         if (!programs || !Array.isArray(programs)) {
-            const availableSems = await this.apiClient.getAvailableSemesters();
             throw new ProgramNotFoundError(undefined, year, sem);
         }
 
@@ -204,7 +221,16 @@ export class CourseService {
         year: string,
         sem: string,
         programIdOrName: string
-    ): Promise<{ program_name: string; courses: Partial<Course>[] }> {
+    ): Promise<{
+        program_id: string;
+        program_name: string;
+        link?: string;
+        upstream_course_count: number;
+        matched_course_count: number;
+        unmatched_course_ids?: string[];
+        note?: string;
+        courses: Partial<Course>[];
+    }> {
         const programs = await this.getPrograms(year, sem);
         const program = programs.find(
             (p) => p.id === programIdOrName || (p.name && p.name.includes(programIdOrName))
@@ -214,18 +240,46 @@ export class CourseService {
             throw new ProgramNotFoundError(programIdOrName, year, sem);
         }
 
+        const { ids, sourceField } = extractProgramCourseIds(program);
         const courses = await this.getSemesterCourses(year, sem);
-        const courseIds = new Set(program.course || []);
-        const matched = courses.filter((c) => courseIds.has(c.id));
+        const courseIdSet = new Set(ids);
+        const matched = courses.filter((c) => courseIdSet.has(c.id) || courseIdSet.has(c.code));
+
+        const matchedKeySet = new Set<string>();
+        for (const c of matched) {
+            if (c.id) matchedKeySet.add(c.id);
+            if (c.code) matchedKeySet.add(c.code);
+        }
+        const unmatchedCourseIds = ids.filter((id) => !matchedKeySet.has(id));
+
+        let note: string | undefined;
+        if (sourceField === "missing") {
+            note = "上游 mprogram.json 此筆微學程缺少 courses 陣列欄位，可能為上游資料格式異動。";
+        } else if (ids.length === 0) {
+            note = "上游 mprogram.json 顯示此微學程於該學期無開課清單（courses 為空陣列）。";
+        } else if (unmatchedCourseIds.length > 0) {
+            note = `上游清單中有 ${unmatchedCourseIds.length} 筆課號未出現在該學期已抓取之部別課程資料中，已列於 unmatched_course_ids。`;
+        }
 
         return {
+            program_id: program.id,
             program_name: program.name,
+            link: program.link,
+            upstream_course_count: ids.length,
+            matched_course_count: matched.length,
+            ...(unmatchedCourseIds.length > 0 ? { unmatched_course_ids: unmatchedCourseIds } : {}),
+            ...(note ? { note } : {}),
             courses: matched.map((c) => ({
+                id: c.id,
                 code: c.code,
                 name: c.name,
                 credit: c.credit,
+                courseType: c.courseType,
+                courseTypeLabel: getCourseTypeLabel(c.courseType),
+                classes: (c.class || []).map((cls) => cls.name),
                 time: c.time,
-                teacher: c.teacher
+                teacher: c.teacher,
+                division: c._division
             }))
         };
     }

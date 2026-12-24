@@ -25,7 +25,7 @@ export interface Course {
     };
     credit: string;
     hours: string;
-    courseType: string; // e.g. "必修", "選修"
+    courseType: string; // e.g. NTUT symbols "○", "●", "△", "▲", "☆", "★" or Chinese labels "必修", "選修"
     teacher: CourseTeacher[];
     time: Record<string, string[]>; // e.g. { "mon": ["1", "2"] }
     classroom: CourseClassroom[];
@@ -39,6 +39,7 @@ export interface Course {
     };
     language?: string;
     _division?: string;
+    _divisions?: string[];
     _yearSem?: string;
 }
 
@@ -57,6 +58,8 @@ export interface Department {
 export interface MicroProgram {
     id: string;
     name: string;
+    link?: string;
+    courses?: string[];
     course?: string[];
 }
 
@@ -90,6 +93,7 @@ export interface ParsedPrerequisiteItem {
 }
 
 export interface CoursePrerequisiteAudit {
+    course_id?: string;
     course_code: string;
     course_name: string;
     department_classes?: string[];

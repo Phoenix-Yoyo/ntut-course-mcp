@@ -6,6 +6,7 @@ import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { ValidationError } from "../types/errors.js";
 import { DATA_SOURCE_NOTICE } from "../utils/response.js";
+import { findMatchingCourses } from "../utils/courseHelpers.js";
 
 export const internationalTools: ToolDefinition[] = [
     {
@@ -87,7 +88,7 @@ export const internationalTools: ToolDefinition[] = [
                 },
                 categories: {
                     type: "object",
-                    description: "Object mapping domain category names to arrays of course codes (e.g. {'Mathematics': ['310001', '310002']})"
+                    description: "Object mapping domain category names to arrays of course codes (7-char code like '3002011' or 6-digit section id like '319712')"
                 }
             },
             required: ["conversion_rate", "categories"]
@@ -110,7 +111,7 @@ export const internationalTools: ToolDefinition[] = [
                 const catCourses = [];
 
                 for (const code of codes) {
-                    const course = allCourses.find((c) => c.code === code);
+                    const course = findMatchingCourses(allCourses, code)[0];
                     if (course) {
                         const twCredits = parseFloat(course.credit) || 0;
                         catTW += twCredits;
