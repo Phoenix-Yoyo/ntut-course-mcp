@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (C) 2026 Yoyo
+// Copyright (C) 2026 Phoenix-Yoyo
 
 import axios from "axios";
 import { AcademicRegulation, RegulationCategorySummary } from "../types/index.js";
@@ -114,7 +114,7 @@ export class RegulationService {
             const res = await axios.get(REGULATIONS_URL, {
                 timeout: 10000,
                 headers: {
-                    "User-Agent": "ntut-course-mcp/6.0.0 (https://github.com/Yoyo/ntut-course-mcp)",
+                    "User-Agent": "ntut-course-mcp/6.0.0 (https://github.com/Phoenix-Yoyo/ntut-course-mcp)",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
                 }
             });
