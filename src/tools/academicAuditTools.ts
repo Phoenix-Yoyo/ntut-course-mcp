@@ -11,6 +11,7 @@ import {
     findMatchingCoursesInLatestSemester,
     getCourseLevelInfo,
     isExtensionCourse,
+    normalizeCourseTitleKey,
     normalizeYearSem,
     toCleanString
 } from "../utils/courseHelpers.js";
@@ -37,6 +38,11 @@ export const academicAuditTools: ToolDefinition[] = [
                                     min_credits: { type: "number" },
                                     max_credits: { type: "number", description: "Cap on accepted credits for this category" },
                                     codes: { type: "array", items: { type: "string" } },
+                                    exclude_codes: {
+                                        type: "array",
+                                        items: { type: "string" },
+                                        description: "Course codes (7-char code or 6-digit id) explicitly excluded from this category"
+                                    },
                                     course_names: { type: "array", items: { type: "string" } },
                                     course_types: { type: "array", items: { type: "string" } },
                                     departments: { type: "array", items: { type: "string" } },
@@ -48,6 +54,11 @@ export const academicAuditTools: ToolDefinition[] = [
                             }
                         },
                         allow_elective_overflow: { type: "boolean", default: true },
+                        repeatable_codes: {
+                            type: "array",
+                            items: { type: "string" },
+                            description: "Optional list of course codes (7-char code or 6-digit id) explicitly permitted to count across multiple semesters (e.g. repeatable studio/seminar courses). Same-semester duplicate sections are still always excluded."
+                        },
                         non_credit_requirements: {
                             type: "array",
                             items: {
@@ -64,7 +75,7 @@ export const academicAuditTools: ToolDefinition[] = [
                 taken_courses: {
                     type: "array",
                     items: { type: "string" },
-                    description: "List of completed course codes (7-char code like '3002011'/'2B05003' or 6-digit section id like '319712')"
+                    description: "List of completed course codes (7-char code like '3002011'/'2B05003' or 6-digit section id like '319712'). For multi-semester (fall/spring) courses sharing the same 7-char code, pass each semester's 6-digit section id and omit failed/retaken offerings."
                 }
             },
             required: ["rules", "taken_courses"]
@@ -77,9 +88,17 @@ export const academicAuditTools: ToolDefinition[] = [
             if (typeof rules.total_credits !== "number" || !Number.isFinite(rules.total_credits) || rules.total_credits < 0) {
                 throw new ValidationError("rules.total_credits", "total_credits 必須為大於等於 0 的有效數值。");
             }
+            const seenCatIds = new Set<string>();
             for (const cat of rules.categories) {
                 if (!cat || typeof cat !== "object" || !toCleanString(cat.name)) {
                     throw new ValidationError("rules.categories", "每個類別皆必須提供有效的 name。");
+                }
+                const catId = toCleanString(cat.id);
+                if (catId) {
+                    if (seenCatIds.has(catId)) {
+                        throw new ValidationError("rules.categories.id", `偵測到重複的類別 ID「${catId}」，每個畢業類別必須使用唯一 ID。`);
+                    }
+                    seenCatIds.add(catId);
                 }
                 if (typeof cat.min_credits !== "number" || !Number.isFinite(cat.min_credits) || cat.min_credits < 0) {
                     throw new ValidationError("rules.categories.min_credits", `類別「${cat.name}」的 min_credits 必須為大於等於 0 的有效數值。`);
@@ -89,6 +108,36 @@ export const academicAuditTools: ToolDefinition[] = [
                     (typeof cat.max_credits !== "number" || !Number.isFinite(cat.max_credits) || cat.max_credits < 0)
                 ) {
                     throw new ValidationError("rules.categories.max_credits", `類別「${cat.name}」的 max_credits 必須為大於等於 0 的有效數值。`);
+                }
+                if (cat.max_credits !== undefined && cat.max_credits < cat.min_credits) {
+                    throw new ValidationError(
+                        "rules.categories.max_credits",
+                        `類別「${cat.name}」的 max_credits (${cat.max_credits}) 不可小於 min_credits (${cat.min_credits})。`
+                    );
+                }
+                if (cat.priority !== undefined && (typeof cat.priority !== "number" || !Number.isFinite(cat.priority))) {
+                    throw new ValidationError("rules.categories.priority", `類別「${cat.name}」的 priority 必須為有效數值。`);
+                }
+                for (const arrayField of ["codes", "exclude_codes", "course_names", "course_types", "departments"] as const) {
+                    if (cat[arrayField] !== undefined && !Array.isArray(cat[arrayField])) {
+                        throw new ValidationError(
+                            `rules.categories.${arrayField}`,
+                            `類別「${cat.name}」的 ${arrayField} 必須為字串陣列。`
+                        );
+                    }
+                }
+            }
+            if (rules.repeatable_codes !== undefined && !Array.isArray(rules.repeatable_codes)) {
+                throw new ValidationError("rules.repeatable_codes", "repeatable_codes 必須為課號字串陣列。");
+            }
+            if (rules.non_credit_requirements !== undefined) {
+                if (!Array.isArray(rules.non_credit_requirements)) {
+                    throw new ValidationError("rules.non_credit_requirements", "non_credit_requirements 必須為陣列。");
+                }
+                for (const req of rules.non_credit_requirements) {
+                    if (!req || typeof req !== "object" || !toCleanString(req.name)) {
+                        throw new ValidationError("rules.non_credit_requirements", "每項非學分門檻皆必須為包含有效 name 的物件。");
+                    }
                 }
             }
 
@@ -133,53 +182,102 @@ export const academicAuditTools: ToolDefinition[] = [
             if (!Array.isArray(course_codes)) {
                 throw new ValidationError("course_codes", "請提供課號清單陣列。");
             }
-            const cleanCourseCodes = course_codes.map(toCleanString).filter(Boolean);
+            if (taken_courses !== undefined && !Array.isArray(taken_courses)) {
+                throw new ValidationError("taken_courses", "taken_courses 必須為已修課程代碼或名稱的字串陣列。");
+            }
+            if (
+                student_profile !== undefined &&
+                (typeof student_profile !== "object" || student_profile === null || Array.isArray(student_profile))
+            ) {
+                throw new ValidationError("student_profile", "student_profile 必須為包含 department/grade/division 的物件。");
+            }
+            const cleanCourseCodes = Array.from(
+                new Map(
+                    course_codes
+                        .map(toCleanString)
+                        .filter(Boolean)
+                        .map((c) => [c.toUpperCase(), c] as const)
+                ).values()
+            );
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
 
-            // Resolve any course codes/IDs inside taken_courses to their zh/en names
+            // Resolve any course codes/IDs/names inside taken_courses to their code, id, zh, and en names
             const rawTaken: string[] = Array.isArray(taken_courses)
                 ? taken_courses.map(toCleanString).filter(Boolean)
                 : [];
-            const effectiveTaken: string[] = [];
-            const unresolvedCodes: string[] = [];
+            const effectiveTakenSet = new Set<string>();
+            const addEffectiveTaken = (val?: string) => {
+                const clean = toCleanString(val);
+                if (clean) effectiveTakenSet.add(clean);
+            };
+            const addCourseIdentifiers = (c: any) => {
+                addEffectiveTaken(c.code);
+                addEffectiveTaken(c.id);
+                addEffectiveTaken(c.name?.zh);
+                addEffectiveTaken(c.name?.en);
+            };
+            const findByCodeOrExactName = (catalog: any[], entry: string) => {
+                const byCode = findMatchingCourses(catalog, entry);
+                if (byCode.length > 0) return { matches: byCode, matchedByCode: true };
+                const entryNorm = normalizeCourseTitleKey(entry);
+                if (!entryNorm) return { matches: [], matchedByCode: false };
+                return {
+                    matches: catalog.filter(
+                        (c) =>
+                            normalizeCourseTitleKey(c.name?.zh) === entryNorm ||
+                            normalizeCourseTitleKey(c.name?.en) === entryNorm
+                    ),
+                    matchedByCode: false
+                };
+            };
+            const historyLookupEntries: string[] = [];
 
             for (const entry of rawTaken) {
-                if (typeof entry !== "string" || !entry.trim()) continue;
-                effectiveTaken.push(entry);
-                const matches = findMatchingCourses(courses, entry);
+                addEffectiveTaken(entry);
+                const { matches, matchedByCode } = findByCodeOrExactName(courses, entry);
                 if (matches.length > 0) {
-                    const m = matches[0];
-                    if (m.name?.zh) effectiveTaken.push(m.name.zh);
-                    if (m.name?.en) effectiveTaken.push(m.name.en);
-                } else if (/^[A-Za-z0-9]{6,8}$/.test(entry.trim())) {
-                    unresolvedCodes.push(entry);
+                    for (const m of matches) {
+                        addCourseIdentifiers(m);
+                    }
+                    // Name-based matches may share the same title with different historical 7-char codes across departments/semesters
+                    if (!matchedByCode) {
+                        historyLookupEntries.push(entry);
+                    }
+                } else {
+                    historyLookupEntries.push(entry);
                 }
             }
 
-            if (unresolvedCodes.length > 0) {
+            if (historyLookupEntries.length > 0) {
                 try {
                     const allCourses = await defaultCourseService.getAllCourses();
-                    for (const entry of unresolvedCodes) {
-                        const matches = findMatchingCourses(allCourses, entry);
+                    for (const entry of historyLookupEntries) {
+                        const { matches } = findByCodeOrExactName(allCourses, entry);
                         if (matches.length > 0) {
-                            const m = matches[0];
-                            if (m.name?.zh) effectiveTaken.push(m.name.zh);
-                            if (m.name?.en) effectiveTaken.push(m.name.en);
+                            for (const m of matches) {
+                                addCourseIdentifiers(m);
+                            }
                         }
                     }
                 } catch {
                     // Non-fatal: continue with semester-resolved names
                 }
             }
+            const effectiveTaken = Array.from(effectiveTakenSet);
 
             const audits = [];
             const warnings: string[] = [];
             let totalWarnings = 0;
+            const seenSectionKeys = new Set<string>();
+            const seenNotFoundKeys = new Set<string>();
 
             for (const code of cleanCourseCodes) {
                 const matches = findMatchingCourses(courses, code);
                 if (matches.length === 0) {
+                    const nfKey = code.toUpperCase();
+                    if (seenNotFoundKeys.has(nfKey)) continue;
+                    seenNotFoundKeys.add(nfKey);
                     audits.push({
                         course_code: code,
                         course_name: "查無此課程",
@@ -199,6 +297,9 @@ export const academicAuditTools: ToolDefinition[] = [
                 }
 
                 for (const c of matches) {
+                    const secKey = (c.id || c.code || "").toUpperCase();
+                    if (secKey && seenSectionKeys.has(secKey)) continue;
+                    if (secKey) seenSectionKeys.add(secKey);
                     const audit = PrerequisiteParser.auditCourse(c, effectiveTaken, student_profile);
                     if (audit.risk_level !== "NONE") {
                         totalWarnings++;
@@ -278,7 +379,7 @@ export const academicAuditTools: ToolDefinition[] = [
                     results.push({
                         id: course.id,
                         code: course.code,
-                        name: course.name.zh,
+                        name: course.name?.zh || course.code,
                         year_sem: course._yearSem,
                         division: course._division,
                         divisions: course._divisions,
@@ -298,11 +399,11 @@ export const academicAuditTools: ToolDefinition[] = [
                 }
             }
 
-            // Deduplicate results by semester + section id (fallback to code)
+            // Deduplicate results case-insensitively by semester + section id (fallback to code)
             return Array.from(
                 new Map(
                     results.map((item) => [
-                        `${"year_sem" in item ? item.year_sem || "" : ""}:${"id" in item ? item.id || item.code : item.code}`,
+                        `${"year_sem" in item ? (item.year_sem || "").toUpperCase() : ""}:${("id" in item ? item.id || item.code : item.code || "").toUpperCase()}`,
                         item
                     ])
                 ).values()
