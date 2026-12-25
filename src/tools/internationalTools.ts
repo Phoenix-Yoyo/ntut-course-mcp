@@ -106,6 +106,31 @@ export const internationalTools: ToolDefinition[] = [
                 throw new ValidationError("conversion_rate/categories", "請提供大於 0 的有效 conversion_rate 數值與 categories 分類物件。");
             }
 
+            const RESERVED_CATEGORY_KEYS = new Set([
+                "Grand_Total_ECTS",
+                "warnings",
+                "duplicated_courses_excluded",
+                "__proto__",
+                "constructor",
+                "prototype",
+                "toString",
+                "valueOf"
+            ]);
+            for (const cat of Object.keys(categories)) {
+                if (RESERVED_CATEGORY_KEYS.has(cat)) {
+                    throw new ValidationError(
+                        "categories",
+                        `分類名稱 '${cat}' 為回傳報表保留欄位或非法物件鍵，請改用其他分類名稱以避免覆寫。`
+                    );
+                }
+                if (!Array.isArray(categories[cat])) {
+                    throw new ValidationError(
+                        "categories",
+                        `分類「${cat}」的課程清單必須為課號陣列。`
+                    );
+                }
+            }
+
             const allCourses = await defaultCourseService.getAllCourses();
             const results: Record<string, any> = {};
             let grandTotalECTS = 0;
@@ -133,11 +158,16 @@ export const internationalTools: ToolDefinition[] = [
                 existing: SeenEntry,
                 reason: string
             ) => {
+                const courseName =
+                    toCleanString(course.name?.zh) ||
+                    toCleanString(course.name?.en) ||
+                    toCleanString(course.code) ||
+                    rawInput;
                 catCourses.push({
                     input: rawInput,
                     id: course.id,
                     code: course.code,
-                    name: course.name.zh,
+                    name: courseName,
                     tw_credits: 0,
                     ects: 0,
                     sem: course._yearSem,
@@ -155,7 +185,7 @@ export const internationalTools: ToolDefinition[] = [
                     input: rawInput,
                     id: course.id,
                     code: course.code,
-                    name: course.name.zh,
+                    name: courseName,
                     category: cat,
                     duplicate_of_category: existing.category,
                     duplicate_of_input: existing.input,
@@ -177,6 +207,11 @@ export const internationalTools: ToolDefinition[] = [
                     if (!code) continue;
                     const course = findMatchingCourses(allCourses, code)[0];
                     if (course) {
+                        const courseName =
+                            toCleanString(course.name?.zh) ||
+                            toCleanString(course.name?.en) ||
+                            toCleanString(course.code) ||
+                            code;
                         const rawInputUpper = String(code).trim().toUpperCase();
                         const idKey = course.id ? course.id.trim().toUpperCase() : "";
                         const codeKey = course.code ? course.code.trim().toUpperCase() : "";
@@ -189,7 +224,7 @@ export const internationalTools: ToolDefinition[] = [
 
                         // Case 1: Exact same (semester, 6-digit id) offering (both passed by 6-digit id)
                         if (exactOffering && matchedBy === "id" && exactOffering.matchedBy === "id") {
-                            const reason = `課程「${course.name.zh}」（6 碼課號: ${course.id}${course._yearSem ? `，${course._yearSem}` : ""}）與分類「${exactOffering.category}」已計入之相同開課重複，已排除不重複計入 ECTS。`;
+                            const reason = `課程「${courseName}」（6 碼課號: ${course.id}${course._yearSem ? `，${course._yearSem}` : ""}）與分類「${exactOffering.category}」已計入之相同開課重複，已排除不重複計入 ECTS。`;
                             pushDuplicate(catCourses, cat, code, course, exactOffering, reason);
                             continue;
                         }
@@ -197,7 +232,7 @@ export const internationalTools: ToolDefinition[] = [
                         // Case 2: Same bare 7-char code passed twice (ambiguous: retake vs multi-semester)
                         const prevBareCode = prevCodeEntries.find((e) => e.matchedBy === "code");
                         if (matchedBy === "code" && prevBareCode) {
-                            const reason = `7 碼科目代碼 '${course.code}'（${course.name.zh}）重複傳入（前次位於分類「${prevBareCode.category}」），系統無法分辨為重修／誤填或上下學期共用代碼之不同修課，目前暫排除不重複計入 ECTS；若為不同學期各修一次（皆須計入），請改傳各學期的 6 碼開課課號 (id)。`;
+                            const reason = `7 碼科目代碼 '${course.code}'（${courseName}）重複傳入（前次位於分類「${prevBareCode.category}」），系統無法分辨為重修／誤填或上下學期共用代碼之不同修課，目前暫排除不重複計入 ECTS；若為不同學期各修一次（皆須計入），請改傳各學期的 6 碼開課課號 (id)。`;
                             pushDuplicate(catCourses, cat, code, course, prevBareCode, reason);
                             continue;
                         }
@@ -208,7 +243,7 @@ export const internationalTools: ToolDefinition[] = [
                             (matchedBy === "id" && prevBareCode)
                         ) {
                             const existing = matchedBy === "code" ? prevCodeEntries[0] : prevBareCode!;
-                            const reason = `課程「${course.name.zh}」（輸入: ${code}，code: ${course.code}${course.id ? `, id: ${course.id}` : ""}）與分類「${existing.category}」已計入之項目（輸入: ${existing.input}）為相同科目代碼（混用 6 碼課號與 7 碼代碼），已暫排除避免重複計入；若為不同學期各修一次，請兩筆皆改傳各自學期的 6 碼開課課號 (id)。`;
+                            const reason = `課程「${courseName}」（輸入: ${code}，code: ${course.code}${course.id ? `, id: ${course.id}` : ""}）與分類「${existing.category}」已計入之項目（輸入: ${existing.input}）為相同科目代碼（混用 6 碼課號與 7 碼代碼），已暫排除避免重複計入；若為不同學期各修一次，請兩筆皆改傳各自學期的 6 碼開課課號 (id)。`;
                             pushDuplicate(catCourses, cat, code, course, existing, reason);
                             continue;
                         }
@@ -218,11 +253,11 @@ export const internationalTools: ToolDefinition[] = [
                             for (const prev of prevCodeEntries) {
                                 if (prev.sem !== course._yearSem) {
                                     warnings.push(
-                                        `跨學期同代碼提醒：分類「${cat}」的「${course.name.zh}」（6 碼課號: ${course.id}，${course._yearSem || "未知學期"}）與分類「${prev.category}」已計入的「${prev.name}」（6 碼課號: ${prev.id}，${prev.sem || "未知學期"}）共用 7 碼科目代碼 ${course.code} 但屬於不同學期開課，目前兩筆皆計入 ECTS；若為重修（不應重複採計學分），請自行移除其中一筆。`
+                                        `跨學期同代碼提醒：分類「${cat}」的「${courseName}」（6 碼課號: ${course.id}，${course._yearSem || "未知學期"}）與分類「${prev.category}」已計入的「${prev.name}」（6 碼課號: ${prev.id}，${prev.sem || "未知學期"}）共用 7 碼科目代碼 ${course.code} 但屬於不同學期開課，目前兩筆皆計入 ECTS；若為重修（不應重複採計學分），請自行移除其中一筆。`
                                     );
                                 } else {
                                     warnings.push(
-                                        `同學期同代碼提醒：分類「${cat}」的「${course.name.zh}」（6 碼課號: ${course.id}，${course._yearSem || "未知學期"}）與分類「${prev.category}」已計入的「${prev.name}」（6 碼課號: ${prev.id}，${prev.sem || "未知學期"}）為同學期相同科目代碼的不同班別，目前兩筆皆計入 ECTS，請確認是否誤填同課不同班。`
+                                        `同學期同代碼提醒：分類「${cat}」的「${courseName}」（6 碼課號: ${course.id}，${course._yearSem || "未知學期"}）與分類「${prev.category}」已計入的「${prev.name}」（6 碼課號: ${prev.id}，${prev.sem || "未知學期"}）為同學期相同科目代碼的不同班別，目前兩筆皆計入 ECTS，請確認是否誤填同課不同班。`
                                     );
                                 }
                             }
@@ -235,7 +270,7 @@ export const internationalTools: ToolDefinition[] = [
                             code: course.code,
                             id: course.id,
                             sem: course._yearSem,
-                            name: course.name.zh
+                            name: courseName
                         };
                         if (semIdKey) seenBySemId.set(semIdKey, entry);
                         if (codeKey) {
@@ -246,29 +281,31 @@ export const internationalTools: ToolDefinition[] = [
                         }
 
                         // Case 5: Different 7-char code with identical normalized Chinese name -> soft warning
-                        const normName = (course.name?.zh || "").replace(/\s+/g, "");
+                        const normName = toCleanString(course.name?.zh).replace(/\s+/g, "");
                         if (normName) {
                             const prev = seenByName.get(normName);
-                            if (prev && prev.code.toUpperCase() !== codeKey) {
+                            if (prev && (prev.code || "").trim().toUpperCase() !== codeKey) {
                                 warnings.push(
-                                    `同名課程提醒：分類「${cat}」的「${course.name.zh}」(${course.code}) 與分類「${prev.category}」的「${prev.name}」(${prev.code}) 課名相同但代碼不同，目前仍計入 ECTS，請確認是否為重複修習。`
+                                    `同名課程提醒：分類「${cat}」的「${courseName}」(${course.code}) 與分類「${prev.category}」的「${prev.name}」(${prev.code}) 課名相同但代碼不同，目前仍計入 ECTS，請確認是否為重複修習。`
                                 );
                             } else if (!prev) {
                                 seenByName.set(normName, {
                                     category: cat,
                                     input: code,
                                     code: course.code,
-                                    name: course.name.zh
+                                    name: courseName
                                 });
                             }
                         }
 
-                        const twCredits = parseFloat(course.credit) || 0;
-                        catTW += twCredits;
+                        const parsedTw = parseFloat(course.credit);
+                        const twCredits =
+                            Number.isFinite(parsedTw) && parsedTw > 0 ? Math.round(parsedTw * 10000) / 10000 : 0;
+                        catTW = Math.round((catTW + twCredits) * 10000) / 10000;
                         catCourses.push({
                             id: course.id,
                             code: course.code,
-                            name: course.name.zh,
+                            name: courseName,
                             tw_credits: twCredits,
                             ects: Math.round(twCredits * conversion_rate * 100) / 100,
                             sem: course._yearSem
@@ -320,8 +357,20 @@ export const internationalTools: ToolDefinition[] = [
                 throw new ValidationError("file_path/ects_plan_result", "請提供匯出目標檔案路徑與 ECTS 計劃結果物件。");
             }
 
-            const escapeCell = (val: unknown): string =>
-                String(val ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+            const escapeCell = (val: unknown): string => {
+                if (val === null || val === undefined) return "";
+                let raw: string;
+                if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+                    raw = String(val);
+                } else {
+                    try {
+                        raw = JSON.stringify(val) ?? "";
+                    } catch {
+                        raw = "[Object]";
+                    }
+                }
+                return raw.replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
+            };
 
             let md = `# ECTS Study Plan Appendix\n\n`;
             md += `*Generated automatically by NTUT Course MCP Server*\n\n`;
@@ -340,6 +389,7 @@ export const internationalTools: ToolDefinition[] = [
                 md += `|---|---|---|---|---|\n`;
 
                 for (const c of Array.isArray(data.courses) ? data.courses : []) {
+                    if (!c || typeof c !== "object") continue;
                     if (c.status === "NOT_FOUND") {
                         md += `| ${escapeCell(c.code)} | (Not Found) | 0 | 0 | - |\n`;
                     } else if (c.status === "DUPLICATE_EXCLUDED") {

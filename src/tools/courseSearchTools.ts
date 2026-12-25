@@ -5,16 +5,20 @@ import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { ValidationError, CourseNotFoundError } from "../types/errors.js";
 import {
+    departmentsReferToSame,
     findMatchingCourses,
     getCourseLevelInfo,
     getCourseTypeLabel,
+    isGraduateClassName,
     isGraduateCourse,
     matchesCourseType,
     matchesDepartment,
     matchesLanguage,
+    normalizeDayKey,
     normalizeTimeSlotsMap,
     normalizeYearSem,
-    toCleanString
+    toCleanString,
+    validateTimeSlotsMap
 } from "../utils/courseHelpers.js";
 import { attachResponseNotice } from "../utils/response.js";
 
@@ -94,6 +98,19 @@ export const courseSearchTools: ToolDefinition[] = [
             const teacher = toCleanString(rawTeacher);
             const courseType = toCleanString(rawCourseType);
             const language = toCleanString(rawLanguage);
+            if (target_departments !== undefined && !Array.isArray(target_departments)) {
+                throw new ValidationError("target_departments", "target_departments 必須為系所名稱字串陣列。");
+            }
+            if (target_classes !== undefined && !Array.isArray(target_classes)) {
+                throw new ValidationError("target_classes", "target_classes 必須為班級名稱字串陣列。");
+            }
+            if (graduate_only !== undefined && typeof graduate_only !== "boolean") {
+                throw new ValidationError("graduate_only", "graduate_only 必須為布林值 (true/false)。");
+            }
+            if (args.include_unscheduled !== undefined && typeof args.include_unscheduled !== "boolean") {
+                throw new ValidationError("include_unscheduled", "include_unscheduled 必須為布林值 (true/false)。");
+            }
+
             const cleanDepts = Array.isArray(target_departments) ? target_departments.map(toCleanString).filter(Boolean) : [];
             const cleanClasses = Array.isArray(target_classes) ? target_classes.map(toCleanString).filter(Boolean) : [];
             if (min_credit !== undefined && (typeof min_credit !== "number" || !Number.isFinite(min_credit))) {
@@ -108,6 +125,10 @@ export const courseSearchTools: ToolDefinition[] = [
             if (offset !== undefined && (typeof offset !== "number" || !Number.isFinite(offset) || offset < 0)) {
                 throw new ValidationError("offset", "offset 必須為大於等於 0 的有效數值。");
             }
+            const normFree =
+                free_time_slots !== undefined ? validateTimeSlotsMap("free_time_slots", free_time_slots) : null;
+            const normExclude =
+                exclude_time_slots !== undefined ? validateTimeSlotsMap("exclude_time_slots", exclude_time_slots) : null;
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
             let results = courses;
@@ -116,16 +137,20 @@ export const courseSearchTools: ToolDefinition[] = [
                 const kw = keyword.toLowerCase();
                 results = results.filter(
                     (c) =>
-                        (c.name.zh && c.name.zh.toLowerCase().includes(kw)) ||
-                        (c.name.en && c.name.en.toLowerCase().includes(kw)) ||
+                        (c.name?.zh && c.name.zh.toLowerCase().includes(kw)) ||
+                        (c.name?.en && c.name.en.toLowerCase().includes(kw)) ||
                         (c.description?.zh && c.description.zh.toLowerCase().includes(kw)) ||
+                        (c.description?.en && c.description.en.toLowerCase().includes(kw)) ||
                         (c.code && c.code.toLowerCase().includes(kw)) ||
                         (c.id && c.id.toLowerCase().includes(kw))
                 );
             }
 
             if (teacher) {
-                results = results.filter((c) => (c.teacher || []).some((t) => t.name && t.name.includes(teacher)));
+                const tLower = teacher.toLowerCase();
+                results = results.filter((c) =>
+                    (c.teacher || []).some((t) => t?.name && t.name.toLowerCase().includes(tLower))
+                );
             }
 
             if (courseType) {
@@ -133,19 +158,44 @@ export const courseSearchTools: ToolDefinition[] = [
             }
 
             if (cleanDepts.length > 0) {
-                const deps = await defaultCourseService.getDepartments(year, sem);
                 const validClassNames = new Set<string>();
-                for (const dep of deps) {
-                    if (cleanDepts.some((td: string) => matchesDepartment(dep, td))) {
-                        for (const cls of dep.class || []) validClassNames.add(cls.name);
+                try {
+                    const deps = await defaultCourseService.getDepartments(year, sem);
+                    for (const dep of deps) {
+                        if (cleanDepts.some((td: string) => matchesDepartment(dep, td))) {
+                            for (const cls of dep.class || []) {
+                                if (cls?.name) validClassNames.add(cls.name);
+                            }
+                        }
                     }
+                } catch {
+                    // Fallback to direct class-name matching when department metadata is unavailable
                 }
-                results = results.filter((c) => (c.class || []).some((cls) => validClassNames.has(cls.name)));
+                const matchesDeptFallback = (td: string, className: string): boolean => {
+                    if (!departmentsReferToSame(td, className)) return false;
+                    const wantsDept = /(?:學士班|學系|系|學科|科)$/u.test(td);
+                    const wantsInst = /(?:研究所|碩士班|博士班|所)$/u.test(td);
+                    if (wantsDept && !wantsInst) return !isGraduateClassName(className);
+                    if (wantsInst && !wantsDept) return isGraduateClassName(className);
+                    return true;
+                };
+                results = results.filter((c) =>
+                    (c.class || []).some(
+                        (cls) =>
+                            Boolean(cls?.name) &&
+                            (validClassNames.has(cls.name) ||
+                                cleanDepts.some((td: string) => matchesDeptFallback(td, cls.name)))
+                    )
+                );
             }
 
             if (cleanClasses.length > 0) {
+                const cleanClassesLower = cleanClasses.map((tc) => tc.toLowerCase());
                 results = results.filter((c) =>
-                    (c.class || []).some((cls) => cleanClasses.some((tc: string) => cls.name.includes(tc)))
+                    (c.class || []).some((cls) => {
+                        const clsLower = toCleanString(cls?.name).toLowerCase();
+                        return Boolean(clsLower) && cleanClassesLower.some((tc) => clsLower.includes(tc));
+                    })
                 );
             }
 
@@ -165,16 +215,18 @@ export const courseSearchTools: ToolDefinition[] = [
                 results = results.filter((c) => matchesLanguage(c.language, language));
             }
 
-            if (free_time_slots) {
-                const normFree = normalizeTimeSlotsMap(free_time_slots);
+            if (normFree) {
                 results = results.filter((c) => {
                     let hasAnyPeriod = false;
                     for (const day of Object.keys(c.time || {})) {
-                        const dayKey = day.trim().toLowerCase();
-                        const periods = (c.time[day] || []).map((p: string) => String(p).trim().toUpperCase());
+                        const dayKey = normalizeDayKey(day);
+                        const rawPeriods = c.time[day];
+                        const periods = Array.isArray(rawPeriods)
+                            ? rawPeriods.map((p: string) => toCleanString(p).toUpperCase()).filter(Boolean)
+                            : [];
                         if (periods.length === 0) continue;
                         hasAnyPeriod = true;
-                        const allowed = normFree[dayKey];
+                        const allowed = dayKey && Object.hasOwn(normFree, dayKey) ? normFree[dayKey] : undefined;
                         if (!allowed || !periods.every((p: string) => allowed.includes(p))) {
                             return false;
                         }
@@ -186,8 +238,7 @@ export const courseSearchTools: ToolDefinition[] = [
                 });
             }
 
-            if (exclude_time_slots) {
-                const normExclude = normalizeTimeSlotsMap(exclude_time_slots);
+            if (normExclude) {
                 results = results.filter((c) => {
                     const normCourseTime = normalizeTimeSlotsMap(c.time);
                     for (const day of Object.keys(normExclude)) {
@@ -214,7 +265,7 @@ export const courseSearchTools: ToolDefinition[] = [
                     time: c.time,
                     courseType: c.courseType,
                     courseTypeLabel: getCourseTypeLabel(c.courseType),
-                    classes: (c.class || []).map((cls) => cls.name),
+                    classes: (c.class || []).map((cls) => cls?.name).filter(Boolean),
                     teacher: c.teacher || [],
                     division: c._division,
                     ...(c._divisions && c._divisions.length > 0 ? { divisions: c._divisions } : {}),
@@ -306,13 +357,13 @@ export const courseSearchTools: ToolDefinition[] = [
                 return matches.map((c) => ({
                     id: c.id,
                     code: c.code,
-                    name: c.name?.zh,
-                    classes: (c.class || []).map((cls) => cls.name).join(", "),
+                    name: toCleanString(c.name?.zh) || toCleanString(c.name?.en) || toCleanString(c.code),
+                    classes: (c.class || []).map((cls) => cls?.name).filter(Boolean).join(", "),
                     credit: c.credit,
                     hours: c.hours,
                     courseType: c.courseType,
                     courseTypeLabel: getCourseTypeLabel(c.courseType),
-                    teachers: (c.teacher || []).map((t) => t.name).join(", "),
+                    teachers: (c.teacher || []).map((t) => t?.name).filter(Boolean).join(", "),
                     time: c.time,
                     people: `${c.people} (Withdraw: ${c.peopleWithdraw})`,
                     ...(matches.length > 1
@@ -356,14 +407,17 @@ export const courseSearchTools: ToolDefinition[] = [
             const kw = course_name.toLowerCase();
             let matches = allCourses.filter(
                 (c) =>
-                    (c.name.zh && c.name.zh.toLowerCase().includes(kw)) ||
-                    (c.name.en && c.name.en.toLowerCase().includes(kw)) ||
+                    (c.name?.zh && c.name.zh.toLowerCase().includes(kw)) ||
+                    (c.name?.en && c.name.en.toLowerCase().includes(kw)) ||
                     (c.code && c.code.toLowerCase().includes(kw)) ||
                     (c.id && c.id.toLowerCase().includes(kw))
             );
 
             if (teacher) {
-                matches = matches.filter((c) => (c.teacher || []).some((t) => t.name && t.name.includes(teacher)));
+                const tLower = teacher.toLowerCase();
+                matches = matches.filter((c) =>
+                    (c.teacher || []).some((t) => t?.name && t.name.toLowerCase().includes(tLower))
+                );
             }
 
             const totalMatches = matches.length;
@@ -375,9 +429,9 @@ export const courseSearchTools: ToolDefinition[] = [
                 sem: m._yearSem,
                 id: m.id,
                 code: m.code,
-                name: m.name?.zh,
-                classes: (m.class || []).map((cls) => cls.name).join(", "),
-                teachers: (m.teacher || []).map((t) => t.name).join(", "),
+                name: toCleanString(m.name?.zh) || toCleanString(m.name?.en) || toCleanString(m.code),
+                classes: (m.class || []).map((cls) => cls?.name).filter(Boolean).join(", "),
+                teachers: (m.teacher || []).map((t) => t?.name).filter(Boolean).join(", "),
                 people: m.people,
                 peopleWithdraw: m.peopleWithdraw
             }));
