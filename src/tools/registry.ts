@@ -3,7 +3,7 @@
 
 import { ToolDefinition } from "../types/index.js";
 import { createSuccessResponse, createErrorResponse } from "../utils/response.js";
-import { McpError } from "../types/errors.js";
+import { McpError, ValidationError } from "../types/errors.js";
 
 export class ToolRegistry {
     private tools = new Map<string, ToolDefinition>();
@@ -52,6 +52,18 @@ export class ToolRegistry {
                     `未知工具：${name}。`,
                     `請確認調用的工具名稱是否正確。可用工具清單包括：${Array.from(this.tools.keys()).join(", ")}`
                 )
+            );
+        }
+
+        if (
+            args !== undefined &&
+            (typeof args !== "object" ||
+                args === null ||
+                Array.isArray(args) ||
+                Object.prototype.toString.call(args) !== "[object Object]")
+        ) {
+            return createErrorResponse(
+                new ValidationError("arguments", "工具參數必須為 JSON 物件。")
             );
         }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Yoyo
 
-import { ApiClient, defaultApiClient } from "./apiClient.js";
+import { ApiClient, BASE_URL, defaultApiClient } from "./apiClient.js";
 import { Course, Department, MicroProgram } from "../types/index.js";
 import {
     SemesterNotFoundError,
@@ -16,6 +16,7 @@ import {
     findMatchingCoursesInLatestSemester,
     getCourseTypeLabel,
     matchesDepartment,
+    normalizeYearSem,
     toCleanString
 } from "../utils/courseHelpers.js";
 
@@ -28,6 +29,8 @@ const COURSE_DATASETS = [
 export class CourseService {
     private apiClient: ApiClient;
     private allCoursesCache: { timestamp: number; courses: Course[] } | null = null;
+    private allCoursesGeneration = 0;
+    private inFlightAllCourses: Promise<Course[]> | null = null;
     private readonly ALL_COURSES_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
 
     constructor(apiClient: ApiClient = defaultApiClient) {
@@ -38,13 +41,18 @@ export class CourseService {
      * Clear aggregated historical courses cache
      */
     public clearAllCoursesCache(): void {
+        this.allCoursesGeneration++;
         this.allCoursesCache = null;
+        this.inFlightAllCourses = null;
     }
 
     /**
      * Fetch all division courses for a semester and merge them with deduplication.
      */
     public async getSemesterCourses(year: string, sem: string): Promise<Course[]> {
+        const normalized = normalizeYearSem(year, sem);
+        year = normalized.year;
+        sem = normalized.sem;
         let anyDatasetFound = false;
         let lastNetworkError: UpstreamNetworkError | null = null;
 
@@ -63,16 +71,21 @@ export class CourseService {
                     }
                 } catch (err) {
                     if (err instanceof SemesterNotFoundError) throw err;
-                    if (err instanceof UpstreamNetworkError) lastNetworkError = err;
+                    if (err instanceof UpstreamNetworkError) {
+                        lastNetworkError = err;
+                    } else {
+                        throw err;
+                    }
                 }
                 return [];
             })
         );
 
+        if (lastNetworkError) {
+            throw lastNetworkError;
+        }
+
         if (!anyDatasetFound) {
-            if (lastNetworkError) {
-                throw lastNetworkError;
-            }
             const availableSems = await this.apiClient.getAvailableSemesters();
             throw new SemesterNotFoundError(year, sem, availableSems);
         }
@@ -107,57 +120,81 @@ export class CourseService {
             return this.allCoursesCache.courses;
         }
 
-        const mainIndex = await this.apiClient.fetchJson("/main.json");
-        if (!mainIndex || typeof mainIndex !== "object") {
-            return [];
+        if (this.inFlightAllCourses) {
+            return this.inFlightAllCourses;
         }
 
-        const sortedYears = Object.keys(mainIndex).sort((a, b) => parseInt(b, 10) - parseInt(a, 10));
-        const targets: Array<{ year: string; sem: string }> = [];
-
-        for (const year of sortedYears) {
-            const sems = Array.isArray(mainIndex[year])
-                ? [...mainIndex[year]].sort((a, b) => parseInt(String(b), 10) - parseInt(String(a), 10))
-                : [];
-            for (const sem of sems) {
-                targets.push({ year, sem: String(sem) });
+        const gen = this.allCoursesGeneration;
+        const runLoad = (async () => {
+            const mainIndex = await this.apiClient.fetchJson("/main.json");
+            if (!mainIndex || typeof mainIndex !== "object" || Array.isArray(mainIndex)) {
+                throw new UpstreamNetworkError(`${BASE_URL}/main.json`, new Error("Invalid main.json index payload"));
             }
-        }
 
-        const results: Course[][] = new Array(targets.length);
-        let nextIndex = 0;
-        let lastNetworkError: UpstreamNetworkError | null = null;
-        const concurrency = Math.min(8, Math.max(1, targets.length));
+            const sortedYears = Object.keys(mainIndex).sort(
+                (a, b) => (parseInt(b, 10) || 0) - (parseInt(a, 10) || 0)
+            );
+            const targets: Array<{ year: string; sem: string }> = [];
 
-        const worker = async () => {
-            while (nextIndex < targets.length) {
-                const idx = nextIndex++;
-                const { year, sem } = targets[idx];
-                try {
-                    results[idx] = await this.getSemesterCourses(year, sem);
-                } catch (err) {
-                    results[idx] = [];
-                    if (err instanceof UpstreamNetworkError) {
-                        lastNetworkError = err;
-                    }
-                    // Ignore missing division or semester in historical scan
+            for (const year of sortedYears) {
+                const sems = Array.isArray(mainIndex[year])
+                    ? [...mainIndex[year]].sort(
+                          (a, b) => (parseInt(String(b), 10) || 0) - (parseInt(String(a), 10) || 0)
+                      )
+                    : [];
+                for (const sem of sems) {
+                    targets.push({ year, sem: String(sem) });
                 }
             }
-        };
 
-        await Promise.all(Array.from({ length: concurrency }, () => worker()));
-        const allCourses = results.flat();
+            const results: Course[][] = new Array(targets.length);
+            let nextIndex = 0;
+            let lastNetworkError: UpstreamNetworkError | null = null;
+            const concurrency = Math.min(8, Math.max(1, targets.length));
 
-        if (allCourses.length === 0 && lastNetworkError) {
-            throw lastNetworkError;
+            const worker = async () => {
+                while (nextIndex < targets.length) {
+                    const idx = nextIndex++;
+                    const { year, sem } = targets[idx];
+                    try {
+                        results[idx] = await this.getSemesterCourses(year, sem);
+                    } catch (err) {
+                        results[idx] = [];
+                        if (err instanceof SemesterNotFoundError) {
+                            // Ignore missing division or semester (404 / SemesterNotFoundError) in historical scan
+                        } else if (err instanceof UpstreamNetworkError) {
+                            lastNetworkError = err;
+                        } else {
+                            throw err;
+                        }
+                    }
+                }
+            };
+
+            await Promise.all(Array.from({ length: concurrency }, () => worker()));
+            if (lastNetworkError) {
+                throw lastNetworkError;
+            }
+            const allCourses = results.flat();
+
+            if (gen === this.allCoursesGeneration) {
+                this.allCoursesCache = {
+                    timestamp: Date.now(),
+                    courses: allCourses
+                };
+            }
+
+            return allCourses;
+        })();
+
+        this.inFlightAllCourses = runLoad;
+        try {
+            return await runLoad;
+        } finally {
+            if (this.inFlightAllCourses === runLoad) {
+                this.inFlightAllCourses = null;
+            }
         }
-
-        this.allCoursesCache = {
-            timestamp: Date.now(),
-            courses: allCourses
-        };
-
-        return allCourses;
     }
 
     /**
@@ -184,22 +221,29 @@ export class CourseService {
      * Get department hierarchy for a semester
      */
     public async getDepartments(year: string, sem: string, keyword?: string): Promise<Department[]> {
+        const normalized = normalizeYearSem(year, sem);
+        year = normalized.year;
+        sem = normalized.sem;
         const deptPath = `/${year}/${sem}/department.json`;
         const deps = await this.apiClient.fetchJson(deptPath, { allow404: true });
 
         if (!deps || !Array.isArray(deps)) {
             const availableSems = await this.apiClient.getAvailableSemesters();
-            throw new SemesterNotFoundError(year, sem, availableSems);
+            if (availableSems.length > 0 && !availableSems.includes(`${year}/${sem}`)) {
+                throw new SemesterNotFoundError(year, sem, availableSems);
+            }
+            throw new DepartmentNotFoundError(keyword, year, sem);
         }
 
-        if (!keyword) {
+        const cleanKeyword = toCleanString(keyword);
+        if (!cleanKeyword) {
             return deps;
         }
 
-        const filtered = deps.filter((d: any) => matchesDepartment(d, keyword));
+        const filtered = deps.filter((d: any) => matchesDepartment(d, cleanKeyword));
 
         if (filtered.length === 0) {
-            throw new DepartmentNotFoundError(keyword, year, sem);
+            throw new DepartmentNotFoundError(cleanKeyword, year, sem);
         }
 
         return filtered;
@@ -209,6 +253,9 @@ export class CourseService {
      * Get micro-programs for a semester
      */
     public async getPrograms(year: string, sem: string): Promise<MicroProgram[]> {
+        const normalized = normalizeYearSem(year, sem);
+        year = normalized.year;
+        sem = normalized.sem;
         const programPath = `/${year}/${sem}/mprogram.json`;
         const programs = await this.apiClient.fetchJson(programPath, { allow404: true });
 
@@ -245,11 +292,16 @@ export class CourseService {
     }> {
         const programs = await this.getPrograms(year, sem);
         const query = toCleanString(programIdOrName);
+        if (!query) {
+            throw new ProgramNotFoundError(programIdOrName, year, sem);
+        }
         const queryUpper = query.toUpperCase();
         const queryLower = query.toLowerCase();
 
         const exactIdMatch = programs.find((p) => p.id && p.id.toUpperCase() === queryUpper);
-        const exactNameMatch = !exactIdMatch ? programs.find((p) => p.name && p.name.trim() === query) : undefined;
+        const exactNameMatch = !exactIdMatch
+            ? programs.find((p) => p.name && p.name.trim().toLowerCase() === queryLower)
+            : undefined;
         const partialMatches =
             !exactIdMatch && !exactNameMatch
                 ? programs.filter((p) => p.name && p.name.toLowerCase().includes(queryLower))

@@ -34,7 +34,7 @@ function isResponseWithNotice(value: unknown): value is ResponseWithNotice<any> 
 export function createSuccessResponse(input: any) {
     const notice = isResponseWithNotice(input) ? input[RESPONSE_NOTICE_SYMBOL] : null;
     const data = isResponseWithNotice(input) ? input.data : input;
-    const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+    const text = typeof data === "string" ? data : (JSON.stringify(data, null, 2) ?? "null");
     const metaText = notice ? `\n\n---\n${notice}\n\n---\n${DATA_SOURCE_NOTICE}` : `\n\n---\n${DATA_SOURCE_NOTICE}`;
     return {
         content: [
@@ -60,7 +60,7 @@ export function createErrorResponse(error: unknown) {
         };
     }
 
-    const message = error instanceof Error ? error.message : String(error);
+    console.error("[NTUT Course MCP] Unexpected internal error:", error);
     return {
         isError: true,
         content: [
@@ -69,7 +69,7 @@ export function createErrorResponse(error: unknown) {
                 text: JSON.stringify({
                     success: false,
                     error_code: "INTERNAL_ERROR",
-                    message,
+                    message: "執行工具時發生未預期之內部錯誤，詳細資訊已記錄於伺服器日誌。",
                     suggestion: "請檢查傳入參數是否正確，或確認遠端網路連線後重試。"
                 }, null, 2)
             }
