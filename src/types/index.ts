@@ -125,14 +125,16 @@ export interface GraduationRulesInput {
     total_credits: number;
     categories: GraduationCategoryRule[];
     allow_elective_overflow?: boolean; // Default true
-    outside_dept_credit_cap?: number; // Optional cap for outside-department courses
+    repeatable_codes?: string[]; // Course codes explicitly allowed to count across multiple semesters (never same semester)
     non_credit_requirements?: Array<{ name: string; required: boolean }>;
 }
 
 export interface AppliedCourseRecord {
+    id?: string;
     code: string;
     name: string;
     credit: number;
+    sem?: string;
     applied_to_category: string;
     is_overflow: boolean;
     original_category?: string;
@@ -159,9 +161,9 @@ export interface GraduationAuditReport {
     total_credits_shortfall: number;
     status: "PASSED" | "FAILED";
     categories: CategoryAuditResult[];
-    duplicated_courses_excluded: Array<{ code: string; name: string; credit: number; reason: string }>;
-    capped_courses: Array<{ code: string; name: string; credit: number; category: string; reason: string }>;
-    unused_courses: Array<{ code: string; name?: string; credit?: number; reason: string }>;
+    duplicated_courses_excluded: Array<{ id?: string; code: string; name: string; credit: number; sem?: string; reason: string }>;
+    capped_courses: Array<{ id?: string; code: string; name: string; credit: number; sem?: string; category: string; reason: string }>;
+    unused_courses: Array<{ id?: string; code: string; name?: string; credit?: number; sem?: string; reason: string }>;
     non_credit_status?: Array<{ name: string; status: "PASSED" | "PENDING" }>;
     audit_notes: string[];
 }

@@ -4,6 +4,8 @@
 import { ToolDefinition } from "../types/index.js";
 import { defaultRegulationService } from "../services/regulationService.js";
 import { ValidationError } from "../types/errors.js";
+import { toCleanString } from "../utils/courseHelpers.js";
+import { attachResponseNotice } from "../utils/response.js";
 
 export const regulationTools: ToolDefinition[] = [
     {
@@ -32,18 +34,33 @@ export const regulationTools: ToolDefinition[] = [
             }
         },
         handler: async (args: any) => {
-            const { keyword, category, unit, limit } = args;
-            const regulations = await defaultRegulationService.searchRegulations({
-                keyword,
-                category,
-                unit,
-                limit
-            });
+            const keyword = toCleanString(args.keyword) || undefined;
+            const category = toCleanString(args.category) || undefined;
+            const unit = toCleanString(args.unit) || undefined;
+            const { limit } = args;
+            const { totalMatches, limit: safeLimit, regulations } =
+                await defaultRegulationService.searchRegulationsWithMeta({
+                    keyword,
+                    category,
+                    unit,
+                    limit
+                });
 
-            return {
-                total_matches: regulations.length,
+            const payload = {
+                total_matches: totalMatches,
+                returned_count: regulations.length,
+                ...(totalMatches > regulations.length ? { truncated: true } : {}),
                 regulations
             };
+
+            if (totalMatches > regulations.length) {
+                return attachResponseNotice(
+                    payload,
+                    `Notice: Showing ${regulations.length} of ${totalMatches} matching regulations (limit=${safeLimit}). Pass a higher limit (up to 500) or narrow your filters to see remaining regulations.`
+                );
+            }
+
+            return payload;
         }
     },
     {
@@ -77,8 +94,8 @@ export const regulationTools: ToolDefinition[] = [
             required: ["id_or_name"]
         },
         handler: async (args: any) => {
-            const { id_or_name } = args;
-            if (!id_or_name || typeof id_or_name !== "string" || !id_or_name.trim()) {
+            const id_or_name = toCleanString(args.id_or_name);
+            if (!id_or_name) {
                 throw new ValidationError("id_or_name", "請提供欲查詢之法規編號（如 'A1', 'E1'）或法規名稱。");
             }
 

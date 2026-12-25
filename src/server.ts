@@ -5,7 +5,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
-import { defaultToolRegistry } from "./tools/registry.js";
+import { ToolRegistry } from "./tools/registry.js";
 import { cacheTools } from "./tools/cacheTools.js";
 import { courseSearchTools } from "./tools/courseSearchTools.js";
 import { scheduleTools } from "./tools/scheduleTools.js";
@@ -27,8 +27,8 @@ export function createServer(): Server {
         }
     );
 
-    // Register all modular tool categories
-    defaultToolRegistry
+    // Register all modular tool categories on a server-scoped registry
+    const registry = new ToolRegistry()
         .registerAll(cacheTools)
         .registerAll(courseSearchTools)
         .registerAll(scheduleTools)
@@ -40,14 +40,14 @@ export function createServer(): Server {
     // MCP Handler: List Tools
     server.setRequestHandler(ListToolsRequestSchema, async () => {
         return {
-            tools: defaultToolRegistry.getToolList()
+            tools: registry.getToolList()
         };
     });
 
     // MCP Handler: Call Tool
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const { name, arguments: args } = request.params;
-        return defaultToolRegistry.execute(name, args);
+        return registry.execute(name, args);
     });
 
     return server;
