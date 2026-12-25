@@ -5,7 +5,20 @@ import { ToolDefinition } from "../types/index.js";
 import { defaultCourseService } from "../services/courseService.js";
 import { defaultApiClient } from "../services/apiClient.js";
 import { ValidationError } from "../types/errors.js";
-import { findMatchingCourses, normalizeTimeSlotsMap, normalizeYearSem, toCleanString } from "../utils/courseHelpers.js";
+import {
+    findMatchingCourses,
+    normalizeDayKey,
+    normalizeTimeSlotsMap,
+    normalizeYearSem,
+    toCleanString,
+    validateTimeSlotsMap
+} from "../utils/courseHelpers.js";
+
+const roundMetric = (n: number): number => Math.round(n * 10000) / 10000;
+const parseNonNegativeMetric = (raw: unknown): number => {
+    const n = parseFloat(toCleanString(raw));
+    return Number.isFinite(n) && n > 0 ? roundMetric(n) : 0;
+};
 
 const DAY_INDEX_MAP: Record<string, number> = {
     sun: 0,
@@ -21,10 +34,10 @@ const DAY_INDEX_MAP: Record<string, number> = {
  * Align a YYYYMMDD semester start date forward to the first occurrence of the target weekday.
  */
 function alignStartDateToDay(startDateStr: string, dayKey: string): string {
-    const targetDow = DAY_INDEX_MAP[dayKey];
-    if (targetDow === undefined || !/^\d{8}$/.test(startDateStr)) {
+    if (!Object.hasOwn(DAY_INDEX_MAP, dayKey) || !/^\d{8}$/.test(startDateStr)) {
         return startDateStr;
     }
+    const targetDow = DAY_INDEX_MAP[dayKey];
     const y = parseInt(startDateStr.slice(0, 4), 10);
     const m = parseInt(startDateStr.slice(4, 6), 10) - 1;
     const d = parseInt(startDateStr.slice(6, 8), 10);
@@ -34,6 +47,32 @@ function alignStartDateToDay(startDateStr: string, dayKey: string): string {
     return `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, "0")}${String(
         date.getUTCDate()
     ).padStart(2, "0")}`;
+}
+
+/**
+ * Parse a calendar event start date in Taiwan time (UTC+8), supporting both date-only strings
+ * (e.g. "2026-09-07") and ISO timestamps ("2026-09-07T00:00:00+08:00" or "2026-09-06T16:00:00.000Z").
+ */
+function parseTaiwanCalendarDate(raw: unknown): { year: number; month: number; day: number } | null {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+    if (dateOnly) {
+        return {
+            year: parseInt(dateOnly[1], 10),
+            month: parseInt(dateOnly[2], 10),
+            day: parseInt(dateOnly[3], 10)
+        };
+    }
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) return null;
+    const taiwan = new Date(parsed.getTime() + 8 * 60 * 60 * 1000);
+    return {
+        year: taiwan.getUTCFullYear(),
+        month: taiwan.getUTCMonth() + 1,
+        day: taiwan.getUTCDate()
+    };
 }
 
 const PERIOD_TIMES: Record<string, { s: string; e: string }> = {
@@ -91,6 +130,10 @@ export const scheduleTools: ToolDefinition[] = [
             if (!Array.isArray(course_codes)) {
                 throw new ValidationError("course_codes", "請輸入完整的選課代碼陣列。");
             }
+            const normBusy =
+                custom_busy_slots !== undefined
+                    ? validateTimeSlotsMap("custom_busy_slots", custom_busy_slots)
+                    : null;
             const cleanCodes = course_codes.map(toCleanString).filter(Boolean);
 
             const courses = await defaultCourseService.getSemesterCourses(year, sem);
@@ -102,13 +145,13 @@ export const scheduleTools: ToolDefinition[] = [
             const warnings: string[] = [];
             const ambiguousCodes: any[] = [];
             const seenSectionIds = new Set<string>();
-            const timeMap: Record<string, Record<string, string>> = {};
+            const seenSubjectCodes = new Map<string, { id: string; name: string }>();
+            const timeMap: Record<string, Record<string, string>> = Object.create(null);
 
-            // Register custom busy slots (normalized day keys and uppercase string periods)
-            if (custom_busy_slots && typeof custom_busy_slots === "object") {
-                const normBusy = normalizeTimeSlotsMap(custom_busy_slots);
+            // Register custom busy slots (validated and normalized day keys / uppercase string periods)
+            if (normBusy) {
                 for (const day of Object.keys(normBusy)) {
-                    if (!timeMap[day]) timeMap[day] = {};
+                    if (!timeMap[day]) timeMap[day] = Object.create(null);
                     for (const period of normBusy[day]) {
                         timeMap[day][period] = "自訂忙碌時段 (USER_BUSY_SLOT)";
                     }
@@ -123,18 +166,30 @@ export const scheduleTools: ToolDefinition[] = [
                 }
 
                 const c = matches[0];
+                const courseName = toCleanString(c.name?.zh) || toCleanString(c.name?.en) || toCleanString(c.code);
                 const dedupKey = c.id || c.code;
                 if (seenSectionIds.has(dedupKey)) {
                     warnings.push(
-                        `代碼 '${code}' 對應之課程「${c.name.zh}」（id: ${dedupKey}）已在課表中，已略過重複計入與自我衝堂檢查。`
+                        `代碼 '${code}' 對應之課程「${courseName}」（id: ${dedupKey}）已在課表中，已略過重複計入與自我衝堂檢查。`
                     );
                     continue;
                 }
                 seenSectionIds.add(dedupKey);
+                const codeKey = (c.code || "").trim().toUpperCase();
+                if (codeKey) {
+                    const prevSameCode = seenSubjectCodes.get(codeKey);
+                    if (prevSameCode && prevSameCode.id !== (c.id || c.code)) {
+                        warnings.push(
+                            `重複科目警告：課表中同時包含同學期相同科目代碼 (${c.code}) 的不同班別（${courseName} id: ${c.id} 與 ${prevSameCode.name} id: ${prevSameCode.id}），請確認是否誤選同課兩班。`
+                        );
+                    } else if (!prevSameCode) {
+                        seenSubjectCodes.set(codeKey, { id: c.id || c.code, name: courseName });
+                    }
+                }
 
                 if (matches.length > 1) {
                     warnings.push(
-                        `代碼 '${code}' 對應 ${matches.length} 個班別，目前僅暫以第一筆（id: ${c.id}，${c.name.zh}）檢查衝堂。請改傳 6 碼開課課號 (id) 以精準指定班別。`
+                        `代碼 '${code}' 對應 ${matches.length} 個班別，目前僅暫以第一筆（id: ${c.id}，${courseName}）檢查衝堂。請改傳 6 碼開課課號 (id) 以精準指定班別。`
                     );
                     ambiguousCodes.push({
                         input: code,
@@ -143,9 +198,9 @@ export const scheduleTools: ToolDefinition[] = [
                         all_sections: matches.map((m) => ({
                             id: m.id,
                             code: m.code,
-                            name: m.name.zh,
-                            classes: (m.class || []).map((cls) => cls.name),
-                            teachers: (m.teacher || []).map((t) => t.name),
+                            name: toCleanString(m.name?.zh) || toCleanString(m.name?.en) || toCleanString(m.code),
+                            classes: (m.class || []).map((cls) => cls?.name).filter(Boolean),
+                            teachers: (m.teacher || []).map((t) => t?.name).filter(Boolean),
                             time: m.time
                         }))
                     });
@@ -154,27 +209,26 @@ export const scheduleTools: ToolDefinition[] = [
                 schedule.push({
                     id: c.id,
                     code: c.code,
-                    name: c.name.zh,
-                    classes: (c.class || []).map((cls) => cls.name),
+                    name: courseName,
+                    classes: (c.class || []).map((cls) => cls?.name).filter(Boolean),
                     credit: c.credit,
                     hours: c.hours,
                     time: c.time
                 });
 
-                totalCredits += parseFloat(c.credit) || 0;
-                totalHours += parseFloat(c.hours) || 0;
+                totalCredits = roundMetric(totalCredits + parseNonNegativeMetric(c.credit));
+                totalHours = roundMetric(totalHours + parseNonNegativeMetric(c.hours));
 
-                for (const rawDay of Object.keys(c.time || {})) {
-                    const day = rawDay.trim().toLowerCase();
-                    if (!timeMap[day]) timeMap[day] = {};
-                    for (const rawPeriod of c.time[rawDay] || []) {
-                        const period = String(rawPeriod).trim().toUpperCase();
+                const normCourseTime = normalizeTimeSlotsMap(c.time);
+                for (const day of Object.keys(normCourseTime)) {
+                    if (!timeMap[day]) timeMap[day] = Object.create(null);
+                    for (const period of normCourseTime[day]) {
                         if (timeMap[day][period]) {
                             conflicts.push(
-                                `星期${day.toUpperCase()} 第 ${period} 節衝突：${timeMap[day][period]} 與 ${c.name.zh} (${c.code})`
+                                `星期${day.toUpperCase()} 第 ${period} 節衝突：${timeMap[day][period]} 與 ${courseName} (${c.code})`
                             );
                         } else {
-                            timeMap[day][period] = `${c.name.zh} (${c.code})`;
+                            timeMap[day][period] = `${courseName} (${c.code})`;
                         }
                     }
                 }
@@ -235,20 +289,29 @@ export const scheduleTools: ToolDefinition[] = [
                     const cal = await defaultApiClient.fetchJson("/calendar.json", { allow404: true });
                     if (cal && Array.isArray(cal)) {
                         const startEvents = cal.filter(
-                            (e: any) => e.summary && (e.summary.includes("開學") || e.summary.includes("正式上課"))
+                            (e: any) =>
+                                e &&
+                                typeof e.summary === "string" &&
+                                (e.summary.includes("開學") || e.summary.includes("正式上課"))
                         );
                         const matchedEvent = startEvents.find((e: any) => {
-                            const d = new Date(e.start);
-                            return (
-                                d.getUTCFullYear() === expectedStartYear &&
-                                Math.abs(d.getUTCMonth() + 1 - expectedStartMonth) <= 1
-                            );
+                            const parsed = parseTaiwanCalendarDate(e?.start);
+                            if (parsed === null || parsed.year !== expectedStartYear) return false;
+                            const summary = toCleanString(e?.summary);
+                            if (sem === "3") {
+                                if (!summary.includes("暑")) return false;
+                            } else if (summary.includes("暑")) {
+                                return false;
+                            }
+                            return Math.abs(parsed.month - expectedStartMonth) <= 1;
                         });
                         if (matchedEvent) {
-                            const d = new Date(matchedEvent.start);
-                            startDateStr = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(
-                                d.getUTCDate()
-                            ).padStart(2, "0")}`;
+                            const parsed = parseTaiwanCalendarDate(matchedEvent.start);
+                            if (parsed) {
+                                startDateStr = `${parsed.year}${String(parsed.month).padStart(2, "0")}${String(
+                                    parsed.day
+                                ).padStart(2, "0")}`;
+                            }
                         }
                     }
                 } catch {
@@ -258,7 +321,14 @@ export const scheduleTools: ToolDefinition[] = [
 
             const icsWarnings: string[] = [];
             const exportedKeys = new Set<string>();
+            const seenSubjectCodes = new Map<string, { id: string; name: string }>();
             let eventsIcs = "";
+            const sanitizeIcsLine = (s: string) => String(s || "").replace(/[\r\n]+/g, " ");
+            const escapeIcsText = (s: string) =>
+                sanitizeIcsLine(s)
+                    .replace(/\\/g, "\\\\")
+                    .replace(/;/g, "\\;")
+                    .replace(/,/g, "\\,");
 
             for (const code of cleanCodes) {
                 const matches = findMatchingCourses(courses, code);
@@ -267,12 +337,24 @@ export const scheduleTools: ToolDefinition[] = [
                     continue;
                 }
                 const c = matches[0];
+                const courseName = toCleanString(c.name?.zh) || toCleanString(c.name?.en) || toCleanString(c.code);
                 const dedupKey = c.id || c.code;
                 if (exportedKeys.has(dedupKey)) {
                     icsWarnings.push(`Duplicate course '${code}' (id: ${dedupKey}) skipped to avoid duplicate calendar events.`);
                     continue;
                 }
                 exportedKeys.add(dedupKey);
+                const codeKey = (c.code || "").trim().toUpperCase();
+                if (codeKey) {
+                    const prevSameCode = seenSubjectCodes.get(codeKey);
+                    if (prevSameCode && prevSameCode.id !== (c.id || c.code)) {
+                        icsWarnings.push(
+                            `Duplicate subject code '${c.code}' across different sections (${prevSameCode.id} and ${c.id || c.code}) in ${year}/${sem}.`
+                        );
+                    } else if (!prevSameCode) {
+                        seenSubjectCodes.set(codeKey, { id: c.id || c.code, name: courseName });
+                    }
+                }
 
                 const isAmbiguous = matches.length > 1;
                 if (isAmbiguous) {
@@ -281,33 +363,43 @@ export const scheduleTools: ToolDefinition[] = [
                     );
                 }
 
+                const emittedDayPeriods = new Set<string>();
                 for (const rawDay of Object.keys(c.time || {})) {
-                    const day = rawDay.trim().toLowerCase();
+                    const day = normalizeDayKey(rawDay);
                     const periods = c.time[rawDay];
-                    if (!periods || periods.length === 0) continue;
-                    const byDay = DAY_MAP[day] || "MO";
+                    if (!Array.isArray(periods) || periods.length === 0) continue;
+                    if (!day || !Object.hasOwn(DAY_MAP, day)) {
+                        icsWarnings.push(`Unrecognized weekday '${rawDay}' for course ${courseName} (${c.code}); skipped.`);
+                        continue;
+                    }
+                    const byDay = DAY_MAP[day];
                     const eventDateStr = alignStartDateToDay(startDateStr, day);
+                    const dtStamp = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
 
                     for (const rawP of periods) {
-                        const p = String(rawP).trim().toUpperCase();
-                        const pt = PERIOD_TIMES[p];
+                        const p = toCleanString(rawP).toUpperCase();
+                        if (!p) continue;
+                        const dpKey = `${day}:${p}`;
+                        if (emittedDayPeriods.has(dpKey)) continue;
+                        emittedDayPeriods.add(dpKey);
+                        const pt = Object.hasOwn(PERIOD_TIMES, p) ? PERIOD_TIMES[p] : undefined;
                         if (!pt) {
-                            icsWarnings.push(`Unrecognized period '${p}' for course ${c.name.zh} (${c.code}) on ${day}.`);
+                            icsWarnings.push(`Unrecognized period '${p}' for course ${courseName} (${c.code}) on ${day}.`);
                             continue;
                         }
-                        const sanitizeIcs = (s: string) => String(s || "").replace(/\r?\n/g, " ");
-                        const locations = (c.classroom || []).map((cr: any) => cr.name).join(", ");
+                        const locations = (c.classroom || []).map((cr: any) => cr?.name || "").filter(Boolean).join(", ");
                         const descLine = isAmbiguous
-                            ? `DESCRIPTION:WARNING: Code '${code}' matched ${matches.length} sections\\; exported id ${c.id}. Pass 6-digit id to specify another section.\n`
+                            ? `DESCRIPTION:${escapeIcsText(`WARNING: Code '${code}' matched ${matches.length} sections; exported id ${c.id}. Pass 6-digit id to specify another section.`)}\n`
                             : "";
                         eventsIcs +=
                             `BEGIN:VEVENT\n` +
-                            `UID:${c.id || c.code}-${day}-${p}@ntut\n` +
-                            `SUMMARY:${sanitizeIcs(c.name.zh)}\n` +
+                            `UID:${sanitizeIcsLine(c.id || c.code)}-${day}-${p}@ntut\n` +
+                            `DTSTAMP:${dtStamp}\n` +
+                            `SUMMARY:${escapeIcsText(courseName)}\n` +
                             `RRULE:FREQ=WEEKLY;BYDAY=${byDay}\n` +
                             `DTSTART:${eventDateStr}T${pt.s}\n` +
                             `DTEND:${eventDateStr}T${pt.e}\n` +
-                            `LOCATION:${sanitizeIcs(locations)}\n` +
+                            `LOCATION:${escapeIcsText(locations)}\n` +
                             descLine +
                             `END:VEVENT\n`;
                     }
@@ -319,7 +411,7 @@ export const scheduleTools: ToolDefinition[] = [
                 "X-WR-CALDESC:NTUT course data is not licensed under this project's MIT License; verify official information with NTUT.\n" +
                 "URL:https://github.com/gnehs/ntut-course-crawler-node\n";
             for (const warning of icsWarnings) {
-                ics += `X-NTUT-WARNING:${warning}\n`;
+                ics += `X-NTUT-WARNING:${sanitizeIcsLine(warning)}\n`;
             }
             ics += eventsIcs;
             ics += "END:VCALENDAR";
@@ -359,13 +451,17 @@ export const scheduleTools: ToolDefinition[] = [
                 return matches.map((c) => ({
                     id: c.id,
                     code: c.code,
-                    name: c.name.zh,
-                    classes: (c.class || []).map((cls) => cls.name).join(", "),
-                    teachers: (c.teacher || []).map((t) => t.name).join(", "),
+                    name: toCleanString(c.name?.zh) || toCleanString(c.name?.en) || toCleanString(c.code),
+                    classes: (c.class || []).map((cls) => cls?.name).filter(Boolean).join(", "),
+                    teachers: (c.teacher || []).map((t) => t?.name).filter(Boolean).join(", "),
                     time: c.time,
-                    classrooms: (c.classroom || []).map((cr: any) =>
-                        cr.room ? `${cr.name} (${cr.room})` : cr.name
-                    ),
+                    classrooms: (c.classroom || [])
+                        .filter((cr: any) => cr && typeof cr === "object" && toCleanString(cr.name))
+                        .map((cr: any) => {
+                            const name = toCleanString(cr.name);
+                            const room = toCleanString(cr.room);
+                            return room ? `${name} (${room})` : name;
+                        }),
                     ...(matches.length > 1
                         ? {
                               matched_sections_count: matches.length,

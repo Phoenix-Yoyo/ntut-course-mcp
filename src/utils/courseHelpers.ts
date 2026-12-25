@@ -5,6 +5,21 @@ import { Course, MicroProgram } from "../types/index.js";
 import { ValidationError } from "../types/errors.js";
 
 /**
+ * Normalize a course title or code for cross-script matching (strips brackets/spaces/hyphens,
+ * maps Chinese numerals 一..四 and fullwidth digits １..９ to ASCII digits, lowercases).
+ */
+export function normalizeCourseTitleKey(name?: unknown): string {
+    return toCleanString(name)
+        .replace(/[()（）\s_-]/g, "")
+        .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+        .replace(/一/g, "1")
+        .replace(/二/g, "2")
+        .replace(/三/g, "3")
+        .replace(/四/g, "4")
+        .toLowerCase();
+}
+
+/**
  * Safely coerce primitive values (string/number/boolean) to a trimmed string.
  * Returns empty string for null, undefined, objects, or arrays.
  */
@@ -32,6 +47,28 @@ export function normalizeYearSem(year: unknown, sem: unknown): { year: string; s
         throw new ValidationError("sem", `學期格式無效：'${s}'。請輸入 '1'、'2' 或 '3'。`);
     }
     return { year: y, sem: s };
+}
+
+/**
+ * Parse a normalized `_yearSem` string such as "114/1" into numeric year and term ("1" | "2" | "3").
+ * Returns null if missing or malformed.
+ */
+export function parseYearSem(yearSem?: string): { year: number; term: "1" | "2" | "3" } | null {
+    const cleaned = toCleanString(yearSem);
+    const match = /^(\d{2,4})\/([123])$/.exec(cleaned);
+    if (!match) return null;
+    return { year: parseInt(match[1], 10), term: match[2] as "1" | "2" | "3" };
+}
+
+/**
+ * Detect whether a course name contains an explicit single-semester sequence marker
+ * such as (一), （二）, (上), (下), (1), (I), or (II), indicating it should not be
+ * automatically treated as a multi-semester shared-code course across fall/spring.
+ */
+export function hasSingleTermSequenceSuffix(courseName?: string): boolean {
+    const clean = toCleanString(courseName);
+    if (!clean) return false;
+    return /[（(]\s*(?:[一二三四五六七八九十]|[1-9１-９]|I{1,3}|IV|VI{1,3}|[ⅠⅡⅢⅣⅥⅦⅧ]|上|下)\s*[）)]/u.test(clean);
 }
 
 export const COURSE_TYPE_LABELS: Record<string, string> = {
@@ -73,7 +110,7 @@ const COURSE_TYPE_QUERY_MAP: Record<string, Set<string>> = {
  * avoiding false positives on undergraduate liberal arts classes such as "博雅課程(一)".
  */
 export function isGraduateClassName(className: string): boolean {
-    const cleaned = (className || "").replace(/博雅/g, "");
+    const cleaned = toCleanString(className).replace(/博雅/g, "");
     if (!cleaned) return false;
     return (
         /(?:碩|博士|博班|博所|博[一二三四五六七]|研究所|\(研\)|（研）|EMBA|在職專班)/i.test(cleaned) ||
@@ -94,9 +131,10 @@ export interface CourseLevelInfo {
  * Determine whether a class name represents an undergraduate class.
  */
 export function isUndergraduateClassName(className: string): boolean {
-    if (!className || isGraduateClassName(className)) return false;
+    const cleaned = toCleanString(className);
+    if (!cleaned || isGraduateClassName(cleaned)) return false;
     return /(?:博雅|大學部|\(大\)|（大）|四技|二技|五專|外生[一二三四]|[\u4e00-\u9fff]+[一二三四五][甲乙丙丁]?$)/.test(
-        className
+        cleaned
     );
 }
 
@@ -105,8 +143,10 @@ export function isUndergraduateClassName(className: string): boolean {
  */
 export function hasUndergradCrossListNote(notes?: string): boolean {
     if (!notes || !/合開/.test(notes)) return false;
-    const cleaned = notes.replace(/(?:碩|博|研)[一二三四五六七]/g, "");
-    return /(?:大學部|大[一二三四]|四技|二技|(?<![碩博研第週節年人樓室棟館])[\u4e00-\u9fff]{1,4}[三四][甲乙丙丁]?(?=[、,，/／&＆+＋與和及\s(（]|合開))/.test(
+    const cleaned = notes
+        .replace(/(?:碩|博|研)[一二三四五六七]/g, "")
+        .replace(/(?:每?[週周]|星期)[一二三四五六日天]+/g, " ");
+    return /(?:大學部|大[一二三四]|四技|二技|[\u4e00-\u9fff]{1,4}(?<![碩博研第週周節年人樓室棟館期教])[三四][甲乙丙丁]?(?=[、,，/／&＆+＋與和及\s(（]|合開))/.test(
         cleaned
     );
 }
@@ -160,7 +200,10 @@ export function isExtensionCourse(course: Course): boolean {
     return (
         course._division === "進修部" ||
         Boolean(course._divisions?.includes("進修部")) ||
-        (course.class || []).some((cls) => cls.name.includes("進修") || cls.name.includes("夜"))
+        (course.class || []).some((cls) => {
+            const name = toCleanString(cls?.name);
+            return name.includes("進修") || name.includes("夜");
+        })
     );
 }
 
@@ -169,7 +212,7 @@ export function isExtensionCourse(course: Course): boolean {
  */
 export function getCourseTypeLabel(rawCourseType?: string): string {
     if (!rawCourseType) return "";
-    return COURSE_TYPE_LABELS[rawCourseType] || rawCourseType;
+    return Object.hasOwn(COURSE_TYPE_LABELS, rawCourseType) ? COURSE_TYPE_LABELS[rawCourseType] : rawCourseType;
 }
 
 /**
@@ -182,7 +225,11 @@ export function matchesCourseType(rawCourseType: string | undefined, query: stri
     if (raw === q) return true;
 
     const normalizedQuery = q.toLowerCase();
-    const accepted = COURSE_TYPE_QUERY_MAP[normalizedQuery] || COURSE_TYPE_QUERY_MAP[q];
+    const accepted = Object.hasOwn(COURSE_TYPE_QUERY_MAP, normalizedQuery)
+        ? COURSE_TYPE_QUERY_MAP[normalizedQuery]
+        : Object.hasOwn(COURSE_TYPE_QUERY_MAP, q)
+        ? COURSE_TYPE_QUERY_MAP[q]
+        : undefined;
     if (accepted) {
         return accepted.has(raw) || accepted.has(getCourseTypeLabel(raw));
     }
@@ -303,23 +350,29 @@ export const DEPARTMENT_ALIAS_MAP: Record<string, string[]> = {
 };
 
 function stripDepartmentSuffix(name: string): string {
-    return name.replace(/(?:學士學位學程|碩士學位學程|博士學位學程|學位學程|研究所|學系|學科|系|所|科)$/u, "").trim();
+    return name
+        .replace(/(?:學士學位學程|碩士學位學程|博士學位學程|學位學程|學士班|碩士班|博士班|研究所|學系|學科|系|所|科)$/u, "")
+        .trim();
 }
 
 /**
  * Expand a department query into equivalent NTUT department.json tokens,
- * respecting explicit 系 / 所 suffix specificity when present.
+ * respecting explicit 系 / 所 / 碩博班 suffix specificity when present.
  */
 export function expandDepartmentQuery(query: string): string[] {
     const trimmed = toCleanString(query);
     if (!trimmed) return [];
 
-    const wantsDept = /(?:學系|系|學科|科)$/u.test(trimmed);
-    const wantsInst = /(?:研究所|所)$/u.test(trimmed);
+    const wantsDept = /(?:學士班|學系|系|學科|科)$/u.test(trimmed);
+    const wantsInst = /(?:研究所|碩士班|博士班|所)$/u.test(trimmed);
     const stem = stripDepartmentSuffix(trimmed);
 
     const out = new Set<string>([trimmed]);
-    const aliases = DEPARTMENT_ALIAS_MAP[trimmed] || DEPARTMENT_ALIAS_MAP[stem];
+    const aliases = Object.hasOwn(DEPARTMENT_ALIAS_MAP, trimmed)
+        ? DEPARTMENT_ALIAS_MAP[trimmed]
+        : Object.hasOwn(DEPARTMENT_ALIAS_MAP, stem)
+        ? DEPARTMENT_ALIAS_MAP[stem]
+        : undefined;
     if (aliases) {
         if (wantsDept && !wantsInst) {
             const deptOnly = aliases.filter((a) => /[系科]$/u.test(a));
@@ -358,11 +411,16 @@ export function matchesDepartment(
 }
 
 function stripClassOrDeptSuffix(name: string): string {
-    return name
-        .replace(/^職/u, "")
-        .replace(/(?:外國學生專班|外生專班|外生|專班)?[一二三四五六七][甲乙丙丁]?$/u, "")
-        .replace(/(?:外國學生專班|外生專班|外生|學士班|碩士班|博士班|學士學位學程|碩士學位學程|博士學位學程|學位學程|研究所|學系|學科|系|所|科)$/u, "")
-        .trim();
+    let current = name.replace(/^職/u, "").trim();
+    for (let i = 0; i < 4; i++) {
+        const next = current
+            .replace(/(?:外國學生專班|外生專班|外生|專班)?[一二三四五六七][甲乙丙丁]?$/u, "")
+            .replace(/(?:外國學生專班|外生專班|外生|學士班|碩士班|博士班|學士學位學程|碩士學位學程|博士學位學程|學位學程|研究所|博所|碩所|學系|學科|[系所科碩博])$/u, "")
+            .trim();
+        if (next === current || !next) break;
+        current = next;
+    }
+    return current;
 }
 
 /**
@@ -450,20 +508,91 @@ const DAY_KEY_MAP: Record<string, string> = {
     "周六": "sat"
 };
 
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_CANONICAL_DAYS = new Set(["sun", "mon", "tue", "wed", "thu", "fri", "sat"]);
+
+/**
+ * Normalize a single day key (e.g. 'Mon', '週三', '星期五') to a 3-letter lowercase key ('mon'..'sun').
+ * Returns empty string for unsafe prototype keys.
+ */
+export function normalizeDayKey(rawDay: string): string {
+    const lower = toCleanString(rawDay).toLowerCase();
+    if (!lower || UNSAFE_OBJECT_KEYS.has(lower)) return "";
+    return Object.hasOwn(DAY_KEY_MAP, lower) ? DAY_KEY_MAP[lower] : lower;
+}
+
+/**
+ * Strictly validate and normalize a user-supplied weekday->periods map (e.g. free_time_slots, custom_busy_slots).
+ * Rejects non-objects, unrecognized weekday keys, and non-array period values.
+ */
+export function validateTimeSlotsMap(paramName: string, slots: unknown): Record<string, string[]> {
+    if (!slots || typeof slots !== "object" || Array.isArray(slots)) {
+        throw new ValidationError(
+            paramName,
+            `${paramName} 必須為星期對節次陣列的物件，例如 {'mon': ['1', '2']}。`
+        );
+    }
+
+    const normalized: Record<string, string[]> = {};
+    for (const [rawDay, rawPeriods] of Object.entries(slots)) {
+        const dayKey = normalizeDayKey(rawDay);
+        if (!dayKey || !VALID_CANONICAL_DAYS.has(dayKey)) {
+            throw new ValidationError(
+                paramName,
+                `${paramName} 包含無效的星期鍵值 '${rawDay}'，請使用 sun/mon/tue/wed/thu/fri/sat 或 週一～週日。`
+            );
+        }
+        if (!Array.isArray(rawPeriods)) {
+            throw new ValidationError(
+                paramName,
+                `${paramName}['${rawDay}'] 必須為節次陣列，例如 ['1', '2']。`
+            );
+        }
+        const periods: string[] = [];
+        for (const p of rawPeriods) {
+            if (typeof p !== "string" && (typeof p !== "number" || !Number.isFinite(p))) {
+                throw new ValidationError(
+                    paramName,
+                    `${paramName}['${rawDay}'] 包含無效的節次值，請提供有效字串或數字節次。`
+                );
+            }
+            const cleanP = toCleanString(p).toUpperCase();
+            if (!cleanP) {
+                throw new ValidationError(
+                    paramName,
+                    `${paramName}['${rawDay}'] 包含無效的節次值，請提供有效字串或數字節次。`
+                );
+            }
+            if (!periods.includes(cleanP)) {
+                periods.push(cleanP);
+            }
+        }
+        if (!Object.hasOwn(normalized, dayKey)) {
+            normalized[dayKey] = [];
+        }
+        for (const p of periods) {
+            if (!normalized[dayKey].includes(p)) {
+                normalized[dayKey].push(p);
+            }
+        }
+    }
+    return normalized;
+}
+
 /**
  * Normalize a day->periods map to lowercase 3-letter day keys and trimmed uppercase string periods.
  */
 export function normalizeTimeSlotsMap(slots: Record<string, any> | undefined): Record<string, string[]> {
     const normalized: Record<string, string[]> = {};
-    if (!slots || typeof slots !== "object") return normalized;
+    if (!slots || typeof slots !== "object" || Array.isArray(slots)) return normalized;
 
     for (const [rawDay, rawPeriods] of Object.entries(slots)) {
-        const dayKey = DAY_KEY_MAP[rawDay.trim().toLowerCase()] || rawDay.trim().toLowerCase();
-        if (!Array.isArray(rawPeriods)) continue;
+        const dayKey = normalizeDayKey(rawDay);
+        if (!dayKey || !Array.isArray(rawPeriods)) continue;
         const periods = rawPeriods
-            .map((p) => String(p).trim().toUpperCase())
+            .map((p) => toCleanString(p).toUpperCase())
             .filter((p) => p.length > 0);
-        if (!normalized[dayKey]) {
+        if (!Object.hasOwn(normalized, dayKey)) {
             normalized[dayKey] = [];
         }
         for (const p of periods) {
